@@ -1,0 +1,17 @@
+sample-data/
+assests/
+tests/
+.test-runtime/
+production-data/
+confidential/
+backups/
+reports/
+**/*.xlsx
+**/*.xls
+**/*.xlsm
+**/*.xlsb
+**/*.ods
+**/*.csv
+**/*.pdf
+**/*.json
+!vercel.json
