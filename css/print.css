@@ -1,0 +1,43 @@
+@page {
+  size:A4 portrait;
+  margin:11mm;
+}
+
+body:has(.form-paper) {
+  background:white;
+}
+
+body:has(.form-paper) .sidebar,body:has(.form-paper) .topbar,body:has(.form-paper) .page-head,body:has(.form-paper) .main>*:not(#module),body:has(.form-paper) #module>*:not(#preview),.toast,.skip,.busy {
+  display:none!important;
+}
+
+.layout,.main,#preview,.form-paper {
+  padding:0!important;
+  margin:0!important;
+  max-width:none!important;
+}
+
+.form-paper thead {
+  display:table-header-group;
+}
+
+.form-header {
+  --form-header-side:25mm;
+  break-after:avoid;
+}
+
+.form-paper tr,.form-paper .signatures {
+  break-inside:avoid;
+}
+
+.form-paper h3 {
+  break-after:avoid;
+}
+
+.form-paper section {
+  margin:.65rem 0;
+}
+
+.form-paper .part-heading {
+  break-after:avoid;
+}
