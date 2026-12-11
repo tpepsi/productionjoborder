@@ -21,6 +21,10 @@ body:has(.form-paper) .sidebar,body:has(.form-paper) .topbar,body:has(.form-pape
   display:table-header-group;
 }
 
+.form-paper .form-process-table th,.form-paper .form-process-table td {
+  padding-inline:1mm;
+}
+
 .form-header {
   --form-header-side:25mm;
   break-after:avoid;

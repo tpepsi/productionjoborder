@@ -1,11 +1,11 @@
 import {transaction, confirmed, stamped, audit, stateOf, watchProduction} from "./database.js";
 import {reconcileSavedAllocation} from "./fifo-engine.js";
-import {partLabels, isWelding, isFinal, weldingDetails, buildFormModel, renderForm, createExcelForm, resolveLogo, itemHeading, formReference} from "./form-document.js";
+import {partLabels, isWelding, isFinal, defaultCriteria, weldingDetails, buildFormModel, renderForm, createExcelForm, resolveLogo, itemHeading, formReference} from "./form-document.js";
 import {esc, uid, key, str, sum, group, num, fmtDate, parseDate, card, table, button, actionId, field, selectField, idOptions, errorIf, guarded, notify, busy, excelJS, xlsxType, download, fileName, now} from "./utils.js";
 
 const formStores=["jobOrderItems","salesOrderReferences","products","processes","processRouting","rawMaterialRecords","formSettings","processRecords","inspectionRecords"];
 const liveStores=["jobOrders","settings","fifoAllocations","allocationVersions","generatedFormHistory"];
-const actualFields=[["qty","Actual Qty","number","min=0 step=any"],["operator","Operator","text",""],["date","Actual Date","date",""],["result","Output OK/NG","text",""],["defect","Defect","text",""],["remarks","Remarks","textarea",""]];
+const actualFields=[["qty","Actual Qty","number","min=0 step=any"],["operator","Operator","text",""],["date","Actual Date","date",""],["criteria","Criteria","text",""],["result","Output OK/NG","text",""],["defect","Defect","text",""],["remarks","Remarks","textarea",""]];
 const inspectionFields=[["reference","Acceptance criteria reference","text"],["result","Actual inspection result","text"],["release","Authorized release","text"],["date","Release date","date"]];
 const persistedFields=snapshot=>({
   joId:snapshot.jo.id,selected:snapshot.selected,parts:snapshot.parts,selection:snapshot.selection,
@@ -42,7 +42,7 @@ export async function saveFormData(snapshot,expectedRevision){
         const verification=inspections[pair]??{};
         const priorVerification=previousInspections.find(row=>row.id===id);
         const common={id,joId:jo.id,itemId:item.id,processId:process.id,processName:process.name};
-        if(Object.values(actual).some(value=>value!==""&&value!==null)) await tx.put("processRecords",stamped({...common,values:actual},existing));
+        if(actual.criteria!==undefined||Object.values(actual).some(value=>value!==""&&value!==null)) await tx.put("processRecords",stamped({...common,values:actual},existing));
         else if(existing) await tx.del("processRecords",id);
         if(isFinal(process.name)&&Object.values(verification).some(Boolean)) await tx.put("inspectionRecords",stamped({...common,values:verification},priorVerification));
         else if(priorVerification) await tx.del("inspectionRecords",id);
@@ -153,8 +153,10 @@ export async function mount(root,cfg){
     preview.innerHTML=renderForm(model,logo);preview.hidden=false;
   }
   const staleAllocation=()=>data.allocationVersions.length>0&&data.allocationVersions[0].inputToken!==stateOf(data).inputToken;
+  const allocationsByItem=()=>group(confirmed(data).filter(row=>row.joId===jo.id),row=>row.itemId);
+  const suggestedText=qty=>qty?"Suggested from FIFO Welding: "+num(qty)+" pcs (finished-product equivalent)":"";
   function weldingPreview(openPanels){
-    const byItem=group(confirmed(data).filter(row=>row.joId===jo.id),row=>row.itemId);
+    const byItem=allocationsByItem();
     const rows=allItems.map(item=>{
       const details=weldingDetails(byItem.get(item.id)??[],jo.issueDate);
       const panel="welding-"+item.id;
@@ -205,6 +207,7 @@ export async function mount(root,cfg){
       button("Remove Raw Material","remove-material","mini danger",actionId(i))
     ]),"No raw material entries saved for this order.")+'<div class="actions">'+button("Add Raw Material","add-material")+field("Blank rows for handwriting","blankRows",blankRows,"number","min=0 max=50 step=1")+'</div>');
     const weldingProcess=selection.find(process=>isWelding(process.name));
+    const matches=allocationsByItem();
     const actualCard=panel("actual","Manual process and inspection records",
       allItems.filter(row=>selected.includes(row.id)).map(item=>{
         const applicable=selection.filter(process=>isWelding(process.name)?process===weldingProcess:mapping[process.id]?.includes(item.id));
@@ -212,9 +215,11 @@ export async function mount(root,cfg){
           applicable.map(process=>{
             const pair=key(item.id,process.id),actual=manual[pair]??{},verification=inspections[pair]??{};
             const welding=isWelding(process.name);
-            const controls=(welding?actualFields.filter(([f])=>["result","defect"].includes(f)):actualFields).map(([name,label,type,attrs])=>{
+            const controls=(welding?actualFields.filter(([f])=>["criteria","result","defect"].includes(f)):actualFields).map(([name,label,type,attrs])=>{
               const meta='data-actual="'+esc(pair)+'" data-value="'+name+'"';
-              return '<label class="field">'+esc(label)+(type==="textarea"?'<textarea '+meta+'>'+esc(actual[name])+'</textarea>':'<input '+meta+' type="'+type+'" value="'+esc(actual[name])+'" '+attrs+'>')+'</label>';
+              const value=name==="criteria"?actual.criteria??defaultCriteria(process.name):actual[name];
+              const suggestion=name==="qty"?'<small class="muted" data-suggested-item="'+esc(item.id)+'">'+esc(suggestedText(sum(matches.get(item.id)??[])))+'</small>':"";
+              return '<label class="field">'+esc(label)+(type==="textarea"?'<textarea '+meta+'>'+esc(value)+'</textarea>':'<input '+meta+' type="'+type+'" value="'+esc(value)+'" '+attrs+'>')+suggestion+'</label>';
             }).join("");
             const inspection=isFinal(process.name)?'<div class="grid">'+inspectionFields.map(([name,label,type])=>'<label class="field">'+esc(label)+'<input data-inspection="'+esc(pair)+'" data-value="'+name+'" type="'+type+'" value="'+esc(verification[name])+'"></label>').join("")+'</div>':"";
             return '<div class="card"><h3>'+esc(process.name)+'</h3>'+(process.criteria?'<p class="muted">Inspection criteria '+esc(process.criteria)+'</p>':"")+
@@ -245,6 +250,10 @@ export async function mount(root,cfg){
     data={...data,...fresh};
     if(!jo){render();return;}
     editor.querySelector("#welding-matching").innerHTML=weldingPreview(openDetails());
+    const matches=allocationsByItem();
+    for(const hint of editor.querySelectorAll("[data-suggested-item]")){
+      hint.textContent=suggestedText(sum(matches.get(hint.dataset.suggestedItem)??[]));
+    }
     const history=editor.querySelector("#form-history");
     if(history) history.innerHTML=historyTable([...data.generatedFormHistory].sort((a,b)=>b.createdAt.localeCompare(a.createdAt)));
     if((newest.activeVersion!==previous.activeVersion||newest.inputToken!==previous.inputToken)&&preview.dataset.mode==="current") preview.hidden=true;
@@ -332,7 +341,7 @@ export async function mount(root,cfg){
       const request=loadRequest;
       await refreshLive();
       if(request!==loadRequest) return;
-      if(parts.includes("process")&&selection.some(process=>isWelding(process.name))&&staleAllocation()){
+      if(parts.includes("process")&&selection.length&&staleAllocation()){
         await reconcileSavedAllocation({reviewHistorical:true});
         await refreshLive();
         if(request!==loadRequest||staleAllocation()) return;

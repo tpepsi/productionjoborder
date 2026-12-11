@@ -815,6 +815,14 @@ summary {
   overflow-wrap:anywhere;
 }
 
+#jo-form .jo-item-qty {
+  font-variant-numeric:tabular-nums;
+}
+
+.form-paper .form-process-table th,.form-paper .form-process-table td {
+  padding-inline:.22rem;
+}
+
 .form-paper tbody tr:last-child td {
   border-bottom:1px solid black;
 }

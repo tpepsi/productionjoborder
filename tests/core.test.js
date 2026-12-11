@@ -3,16 +3,18 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import {TextEncoder,TextDecoder} from "node:util";
+import "fake-indexeddb/auto";
 import {normalize, parseDate, integer, sum, key, orderStatus} from "../js/utils.js";
-import {demoItems, validateOrder, mergeLines} from "../js/job-order.js";
+import {demoItems, validateOrder, mergeLines, navigateJobOrderItems, saveOrder, cancelOrder} from "../js/job-order.js";
 import {workbookMappings, reusableMapping, extractWorkbook, summaries, filterOutputs, sortOutputs, contentFingerprint} from "../js/excel-import.js";
 import {allocateFIFO, affectedAllocation, currentAllocationView} from "../js/fifo-engine.js";
 import {matchingRows, filterMatchingRows, matchingExport} from "../js/fifo.js";
 import {dashboardSummary} from "../js/dashboard.js";
 import {inspectImport} from "../js/welding-import.js";
-import {weldingDetails, buildFormModel, createExcelForm, formRows, formReference, infoRows, renderForm} from "../js/form-document.js";
+import {weldingDetails, buildFormModel, createExcelForm, formRows, formReference, infoRows, renderForm, processHeaders} from "../js/form-document.js";
 import {computeRequirements, orderBomLines} from "../js/bom.js";
-import {validateBackup, defaults, stores, DB_VERSION} from "../js/database.js";
+import {validateBackup, defaults, stores, DB_VERSION, transaction, readFifo, confirmed, read} from "../js/database.js";
+import {saveFormData} from "../js/form-export.js";
 
 const root=new URL("../",import.meta.url);
 function library(file){
@@ -23,6 +25,64 @@ function library(file){
 }
 const XLSX=library("xlsx.full.min.js");
 const ExcelJS=library("exceljs.min.js");
+test("Item Enter suppresses submission and advances through the row and into the next item",()=>{
+  const focused=[];
+  const form={elements:Object.fromEntries(["code0","qty0","code1","qty1"].map(name=>[name,{focus:()=>focused.push(name)}]))};
+  function press(name,key="Enter"){
+    let prevented=false;
+    navigateJobOrderItems({key,target:{name,dataset:{itemInput:name.at(-1)},matches:()=>true},preventDefault(){prevented=true;}},form,()=>{
+      form.elements.code2={focus:()=>focused.push("code2")};
+      form.elements.code2.focus();
+    });
+    return prevented;
+  }
+  assert.equal(press("code0"),true);
+  assert.equal(press("qty0"),true);
+  assert.equal(press("qty1"),true);
+  assert.equal(press("qty1","ArrowUp"),false);
+  assert.equal(press("qty1","ArrowDown"),false);
+  assert.deepEqual(focused,["qty0","code1","code2"]);
+});
+test("Manually entered item quantities accept positive integer text and reject incomplete or invalid values on save",()=>{
+  const input={number:"JO",issuedBy:"Tester",issueDate:"2026-12-01",category:"Make to Stock"};
+  const order=qty=>validateOrder({...input,items:[{productCode:"Test product",qty}]});
+  assert.equal(order("020").items[0].qty,20);
+  for(const qty of ["","0","-1","2.5","2e1","letters","9007199254740992"]){
+    assert.throws(()=>order(qty),/positive whole quantity/);
+  }
+});
+test("Cancellation without a reason retains the order and audit trail, and reallocates Welding output",async()=>{
+  const input={issuedBy:"Tester",issueDate:"2026-12-01",category:"Make to Stock"};
+  const productCode="Cancellation fixture";
+  await transaction(["productionImports","productionOutputs"],"readwrite",async tx=>{
+    await tx.put("productionImports",{id:"cancel-test-batch",status:"Imported"});
+    await tx.put("productionOutputs",{id:"cancel-test-output",batchId:"cancel-test-batch",date:"2026-12-02",productCode,
+      productKey:normalize(productCode),qty:20,operator:"Test Welder"});
+  });
+  const first=await saveOrder({...input,number:"Cancel test 1",items:[{id:"cancel-test-first",productCode,qty:"20"}]});
+  const next=await saveOrder({...input,number:"Cancel test 2",items:[{id:"cancel-test-next",productCode,qty:"20"}]});
+  const previous=await readFifo();
+  assert.equal(confirmed(previous)[0].joId,first.id);
+  const version=previous.allocationVersions[0];
+  await transaction(["allocationVersions"],"readwrite",tx=>tx.put("allocationVersions",{...version,issuedItems:["cancel-test-first"]}));
+  let approval;
+  await assert.rejects(cancelOrder(first),error=>{
+    approval=error.approval;
+    return /remove or reassign 20 units from confirmed Welding matches/.test(error.message);
+  });
+  assert.ok(approval);
+  assert.equal((await readFifo()).jobOrders.find(row=>row.id===first.id).cancelledAt,undefined);
+  const cancelled=await cancelOrder(first,approval);
+  assert.equal(orderStatus(cancelled,0),"Cancelled");
+  assert.ok(cancelled.cancelledAt);
+  assert.equal(cancelled.cancellationReason,undefined);
+  const current=await readFifo();
+  assert.ok(current.jobOrders.find(row=>row.id===first.id)?.cancelledAt);
+  assert.deepEqual(confirmed(current).map(row=>[row.joId,row.qty]),[[next.id,20]]);
+  const history=await read("allocationVersions","auditLogs");
+  assert.ok(history.allocationVersions.some(row=>row.id===previous.allocationVersions[0].id));
+  assert.deepEqual(history.auditLogs.filter(row=>row.entityId===first.id).map(row=>row.action).sort(),["Job Order cancelled","Job Order created"]);
+});
 const issueDate="2026-11-01";
 const orders=[
   {id:"j2",number:"JO 02",sequence:2,issueDate},
@@ -203,13 +263,14 @@ test("JO-041126-STK reconciles 55 imported units to three Welding rows and 5 exc
     ["Welding",10,"HF","4/11-6/11","","","HF-4/11-8\nHF-6/11-2"]
   ];
   const previewRows=formRows(model).flatMap(page=>page.filter(row=>row.values[0]==="Welding").map(row=>row.values));
-  assert.deepEqual(previewRows,expected);
+  const expectedWithCriteria=expected.map(row=>[...row.slice(0,4),"Appearance & Angle",...row.slice(4)]);
+  assert.deepEqual(previewRows,expectedWithCriteria);
   const buffer=await createExcelForm(ExcelJS,model).xlsx.writeBuffer();
   const workbook=new ExcelJS.Workbook();
   await workbook.xlsx.load(buffer);
   const excelRows=Array.from(workbook.worksheets).flatMap(sheet=>Array.from(sheet.getSheetValues())
     .filter(row=>row?.[1]==="Welding").map(row=>Array.from(row).slice(1)));
-  assert.deepEqual(excelRows,expected);
+  assert.deepEqual(excelRows,expectedWithCriteria);
 });
 function makeDaily(){
   const sheet=XLSX.utils.aoa_to_sheet([
@@ -300,7 +361,8 @@ test("BOM use is revision-specific and consolidation keeps unit, spec and stage 
   assert.equal(lines[0].bom.id,"old");
 });
 test("Excel form includes all parts, confirmed Welding values, embedded logo, portrait setup and continuation pages",async()=>{
-  const png=fs.readFileSync(new URL("assets/logo.png",root));
+  const companyLogo=new URL("assets/logo.png",root);
+  const png=fs.readFileSync(fs.existsSync(companyLogo)?companyLogo:new URL("fixtures/logo.png",import.meta.url));
   const allocations=allocateFIFO(orders,items,outputs).allocations;
   const jo={...orders[1],revision:1,issuedBy:"Demo",category:"Make to Stock",plannedQty:200};
   const formItems=Array.from({length:24},(_,i)=>({...items[1],id:i?"line"+i:"i1",position:i+1}));
@@ -309,7 +371,9 @@ test("Excel form includes all parts, confirmed Welding values, embedded logo, po
     mapping:Object.fromEntries(["w","p","f"].map(id=>[id,formItems.map(row=>row.id)])), manual:{},inspections:{},
     materials:[{name:"Synthetic steel",code:"TEST",date:"2026-11-01"}],blankRows:2,includeMaster:false,products:[],references:[],allocations,cfg:defaults});
   assert.equal(model.items[0].processes[0].qty,200);
-  assert.equal(model.items[0].processes[1].qty,undefined);
+  assert.equal(model.items[0].processes[1].qty,200);
+  assert.equal(model.items[0].processes[1].suggestedQty,200);
+  assert.equal(model.items[1].processes[1].qty,undefined);
   assert.equal(model.items[0].processes[0].result,undefined);
   assert.ok(formRows(model).length>1);
   const logo={data:"data:image/png;base64,"+png.toString("base64"),extension:"png",width:png.readUInt32BE(16),height:png.readUInt32BE(20)};
@@ -325,12 +389,22 @@ test("Excel form includes all parts, confirmed Welding values, embedded logo, po
   const headerSheet=reconstructed.worksheets[0];
   assert.equal(headerSheet.getCell("B1").value,defaults.company);
   assert.equal(headerSheet.getCell("B2").value,defaults.title);
-  assert.equal(headerSheet.getCell("F1").master.address,"B1");
-  assert.equal(headerSheet.getCell("G1").value,"F 01-01");
-  assert.equal(headerSheet.getCell("G2").value,"Rev. 04");
+  assert.equal(headerSheet.getCell("G1").master.address,"B1");
+  assert.equal(headerSheet.getCell("H1").value,"F 01-01");
+  assert.equal(headerSheet.getCell("H2").value,"Rev. 04");
   assert.equal(headerSheet.getCell("B1").alignment.horizontal,"center");
-  assert.equal(headerSheet.getCell("G1").alignment.horizontal,"right");
-  assert.equal(headerSheet.getColumn("A").width,headerSheet.getColumn("G").width);
+  assert.equal(headerSheet.getCell("H1").alignment.horizontal,"right");
+  assert.equal(headerSheet.getColumn("A").width,headerSheet.getColumn("H").width);
+  assert.equal(headerSheet.getCell("B1").font.name,"Times New Roman");
+  assert.ok(headerSheet.getImages()[0].range.tl.col<1);
+  const processSheets=reconstructed.worksheets.filter(ws=>ws.getSheetValues().some(row=>row?.includes("Output OK/NG")));
+  assert.ok(processSheets.length>1);
+  for(const sheet of processSheets){
+    assert.match(sheet.pageSetup.printArea,/^A1:H\d+$/);
+    const header=sheet.getSheetValues().find(row=>row?.includes("Output OK/NG"));
+    assert.deepEqual(Array.from(header).slice(1),["Process","Qty","Operator","Date","Criteria","Output OK/NG","Defect","Remarks"]);
+    assert.equal(sheet.getCell("E"+sheet.getSheetValues().findIndex(row=>row?.includes("Output OK/NG"))).alignment.wrapText,true);
+  }
   const infoHeader=reconstructed.worksheets[0].getSheetValues().findIndex(row=>row?.includes("Product Code"));
   assert.equal(reconstructed.worksheets[0].getCell("B"+infoHeader).border.left.style,"thin");
   const values=reconstructed.worksheets.flatMap(ws=>ws.getSheetValues().flat());
@@ -345,6 +419,50 @@ function singleItemForm(overrides={}){
     selection:[{id:"w",name:"Welding"}],mapping:{},manual:{},inspections:{},materials:[],blankRows:0,includeMaster:false,
     products:[],references:[{itemId:"i1",so:"SO 31"}],allocations:[],cfg:defaults,...overrides});
 }
+test("Process suggestions use each item's Welding allocation without selecting Welding, and preserve actuals and Criteria",()=>{
+  const allocatedItems=[items[1],{...items[1],id:"second",position:2},{...items[1],id:"third",position:3}];
+  const selection=[{id:"p",name:"Painting",criteria:"SOP 1"},{id:"c",name:"Cutting"}];
+  const options={
+    allItems:allocatedItems,selected:allocatedItems.map(row=>row.id),selection,
+    mapping:{p:["i1","second","third"],c:["i1"]},
+    allocations:[{itemId:"i1",qty:20,operator:"Welder",date:"2026-11-01"},{itemId:"second",qty:7}],
+    manual:{[key("i1","c")]:{qty:"0",criteria:"Check length",operator:"Cutter"}}
+  };
+  const model=singleItemForm(options);
+  assert.deepEqual(model.items.map(item=>item.processes[0].qty),[20,7,undefined]);
+  const [painting,cutting]=model.items[0].processes;
+  assert.equal(painting.criteria,"Appearance");
+  assert.equal(painting.criteriaReference,"SOP 1");
+  assert.equal(painting.suggestedQty,20);
+  for(const field of ["operator","date","remarks","result","defect"]) assert.equal(painting[field],undefined);
+  assert.equal(cutting.qty,0);
+  assert.equal(cutting.suggestedQty,undefined);
+  assert.equal(cutting.criteria,"Check length");
+  assert.equal(cutting.operator,"Cutter");
+  const html=renderForm(model);
+  assert.match(html,/<th scope="col">Criteria<\/th><th scope="col">Output OK\/NG<\/th>/);
+  assert.match(html,/Inspection criteria reference: SOP 1/);
+  assert.doesNotMatch(html,/Inspection criteria reference: Appearance/);
+  assert.equal(singleItemForm().items[0].processes[0].criteria,"Appearance & Angle");
+  assert.equal(singleItemForm({manual:{[key("i1","w")]:{criteria:"Check angle"}}}).items[0].processes[0].criteria,"Check angle");
+});
+test("Saving form settings stores edited Criteria and actual Qty by item and process without persisting suggestions",async()=>{
+  const productCode="Process criteria fixture",itemId="criteria-test-item";
+  const jo=await saveOrder({demo:true,number:"Criteria test",issuedBy:"Tester",issueDate:"2026-12-01",category:"Make to Stock",
+    items:[{id:itemId,productCode,qty:30}]});
+  const pair=key(itemId,"p");
+  const snapshot={jo,allItems:[{id:itemId,productCode,qty:30}],selected:[itemId],parts:["process"],
+    selection:[{id:"p",name:"Painting"},{id:"c",name:"Cutting"}],mapping:{p:[itemId],c:[itemId]},manual:{[pair]:{criteria:"Check finish",qty:"7"}},
+    custom:[],materials:[],inspections:{},blankRows:0,includeMaster:false,products:[],references:[],
+    allocations:[{itemId,qty:20}],cfg:defaults};
+  assert.equal(buildFormModel(snapshot).items[0].processes[1].suggestedQty,20);
+  await saveFormData(snapshot,"");
+  const {processRecords}=await read("processRecords");
+  const saved=processRecords.filter(row=>row.joId===jo.id);
+  assert.equal(saved.length,1);
+  assert.equal(saved[0].id,pair);
+  assert.deepEqual(saved[0].values,{criteria:"Check finish",qty:"7"});
+});
 test("Part 1 defaults to essential fields and headers separate Form Number and Revision",()=>{
   const model=singleItemForm();
   assert.deepEqual([model.cfg.formNumber,model.cfg.formRevision],["F 01-01","Rev. 04"]);
@@ -359,14 +477,19 @@ test("Historical form snapshots still render and export their stored combined re
   const {formNumber,formRevision,...cfg}=singleItemForm().cfg;
   const legacy=singleItemForm({includeOrderDetails:true});
   delete legacy.includeOrderDetails;
+  delete legacy.processLayout;
+  legacy.items[0].processes[0].criteria="Legacy SOP";
   legacy.cfg={...cfg,reference:formNumber+" "+formRevision};
   assert.deepEqual(formReference(legacy.cfg),["F 01-01","Rev. 04"]);
   assert.deepEqual(formReference({reference:"Manual reference"}),["Manual reference",""]);
   assert.deepEqual(formReference({reference:"DOC 3 Rev. B"}),["DOC 3","Rev. B"]);
   assert.match(renderForm(legacy),/Customer A/);
+  assert.match(renderForm(legacy),/Inspection criteria reference: Legacy SOP/);
+  assert.doesNotMatch(renderForm(legacy),/<th scope="col">Criteria<\/th>/);
   const sheet=createExcelForm(ExcelJS,legacy).worksheets[0];
   assert.equal(sheet.getCell("G1").value,"F 01-01");
   assert.equal(sheet.getCell("G2").value,"Rev. 04");
+  assert.equal(sheet.columnCount,7);
 });
 test("Long Welding Remarks retain every entry in the consolidated cell and print continuations",async()=>{
   const allocations=Array.from({length:86},(_,i)=>({
@@ -381,7 +504,7 @@ test("Long Welding Remarks retain every entry in the consolidated cell and print
   const rows=loaded.worksheets.flatMap(sheet=>sheet.getSheetValues().filter(Boolean));
   const welding=rows.filter(row=>row[1]==="Welding");
   assert.equal(welding.length,1);
-  assert.equal(welding[0][7],remarks);
+  assert.equal(welding[0][processHeaders.indexOf("Remarks")+1],remarks);
   const printRemarks=rows.filter(row=>/^Remarks \((?:full text|continued)\)\n/.test(String(row[1])))
     .map(row=>row[1].split("\n").slice(1).join("\n")).join("\n");
   assert.equal(printRemarks,remarks);

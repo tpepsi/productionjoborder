@@ -4,10 +4,11 @@ import {fmtDate, esc, sum, key, group} from "./utils.js";
 export const partLabels={info:"Part 1 — Job Order Information",raw:"Part 2 — Raw Material Information",process:"Part 3 — Production Process Record"};
 export const itemHeaders=["No.","Product Code","Qty"];
 export const materialHeaders=["Raw Material","Code","Date Received"];
-export const processHeaders=["Process","Qty","Operator","Date","Output OK/NG","Defect","Remarks"];
-export const processFields=["name","qty","operator","date","result","defect","remarks"];
+export const processHeaders=["Process","Qty","Operator","Date","Criteria","Output OK/NG","Defect","Remarks"];
+export const processFields=["name","qty","operator","date","criteria","result","defect","remarks"];
 export const isWelding=name=>name.trim().toLowerCase()==="welding";
 export const isFinal=name=>name.trim().toLowerCase()==="final inspection";
+export const defaultCriteria=name=>isWelding(name)?"Appearance & Angle":"Appearance";
 
 export function weldingDetails(allocations,issueDate=""){
   const info=itemAllocation(allocations);
@@ -26,24 +27,29 @@ export function weldingDetails(allocations,issueDate=""){
 export function buildFormModel({jo,allItems,selected,parts,selection,mapping,manual,inspections,materials,blankRows,
   includeMaster,includeOrderDetails=false,products,references,allocations,cfg}){
   const welding=selection.find(process=>isWelding(process.name));
-  const allocationsByItem=group(allocations,row=>row.itemId);
+  const allocationsByItem=group(allocations.filter(row=>row.joId===undefined||row.joId===jo.id),row=>row.itemId);
   const items=allItems.filter(row=>selected.includes(row.id)).map(item=>{
     const matching=products.filter(row=>row.productKey===item.productKey);
     const product=matching.length===1?matching[0]:null;
     const master=includeMaster && product?[product.drawing&&"Drawing: "+product.drawing,product.drawingRev&&"Revision: "+product.drawingRev,product.material&&"Material: "+product.material].filter(Boolean):[];
     const customers=includeOrderDetails?references.filter(row=>row.itemId===item.id)
       .map(row=>[row.customer,row.so,row.qty&&"Qty "+row.qty].filter(Boolean).join(" / ")):[];
+    const matched=allocationsByItem.get(item.id)??[];
+    const matchedQty=sum(matched);
     const processes=selection.filter(row=>isWelding(row.name)?row===welding:mapping[row.id]?.includes(item.id)).map(process=>{
       const actual={...manual[key(item.id,process.id)]};
-      if(actual.qty!==undefined&&actual.qty!=="") actual.qty=Number(actual.qty);
+      const hasActualQty=actual.qty!==undefined&&actual.qty!==null&&actual.qty!=="";
+      const suggestedQty=process!==welding&&!hasActualQty?matchedQty||undefined:undefined;
+      const qty=hasActualQty?Number(actual.qty):suggestedQty;
       const verification=inspections[key(item.id,process.id)]??{};
-      const generated=process===welding?weldingDetails(allocationsByItem.get(item.id)??[],jo.issueDate):{};
-      return {id:process.id,name:process.name,criteria:process.criteria??"",...actual,...generated,
+      const generated=process===welding?weldingDetails(matched,jo.issueDate):{};
+      return {...actual,id:process.id,name:process.name,qty,suggestedQty,criteria:actual.criteria??defaultCriteria(process.name),
+        criteriaReference:process.criteria??"",...generated,
         acceptance:isFinal(process.name)?verification:{},isWelding:isWelding(process.name),isFinal:isFinal(process.name)};
     });
     return {...item,master,customers,processes};
   });
-  return {jo,parts,items,includeOrderDetails,total:sum(items),materials:[...materials,...Array.from({length:blankRows},()=>({name:"",code:"",date:""}))],
+  return {jo,parts,items,includeOrderDetails,processLayout:2,total:sum(items),materials:[...materials,...Array.from({length:blankRows},()=>({name:"",code:"",date:""}))],
     cfg:{company:cfg.company,title:cfg.title,formNumber:cfg.formNumber,formRevision:cfg.formRevision,paper:cfg.paper,
       font:cfg.font,fontSize:cfg.fontSize,dateFormat:cfg.dateFormat}};
 }
@@ -63,43 +69,55 @@ export function infoRows(model){
   return rows.filter(([,value])=>value);
 }
 const itemDescription=item=>[item.productCode,...item.master,...item.customers.map(value=>"Customer / SO: "+value)].join("\n");
-const processCells=process=>processFields.map(name=>process[name]??"");
-const inspectionText=process=>[
-  process.criteria&&"Inspection criteria reference: "+process.criteria,
-  process.isFinal&&"Acceptance criteria reference: "+(process.acceptance.reference||"____________________"),
-  process.isFinal&&"Actual result: "+(process.acceptance.result||"____________________"),
-  process.isFinal&&"Authorized release: "+(process.acceptance.release||"____________________"),
-  process.isFinal&&"Release date: "+(process.acceptance.date||"____________________")
-].filter(Boolean).join("\n");
-function paperTable(headers,rows,widths){
-  return '<table><colgroup>'+widths.map(width=>'<col style="width:'+width+'%">').join("")+'</colgroup><thead><tr>'+headers.map(label=>'<th scope="col">'+esc(label)+'</th>').join("")+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(value=>'<td>'+esc(value)+'</td>').join("")+'</tr>').join("")+'</tbody></table>';
+const processCells=(process,fields)=>fields.map(name=>process[name]??"");
+function inspectionText(process,current){
+  const reference=current?process.criteriaReference:process.criteria;
+  return [
+    reference&&(!current||reference.trim()!==process.criteria.trim())&&"Inspection criteria reference: "+reference,
+    process.isFinal&&"Acceptance criteria reference: "+(process.acceptance?.reference||"____________________"),
+    process.isFinal&&"Actual result: "+(process.acceptance?.result||"____________________"),
+    process.isFinal&&"Authorized release: "+(process.acceptance?.release||"____________________"),
+    process.isFinal&&"Release date: "+(process.acceptance?.date||"____________________")
+  ].filter(Boolean).join("\n");
+}
+const cancelledLabel=jo=>"CANCELLED"+(jo.cancellationReason?.trim()?" — "+jo.cancellationReason:"");
+function paperTable(headers,rows,widths,classes=""){
+  return '<table'+(classes?' class="'+classes+'"':"")+'><colgroup>'+widths.map(width=>'<col style="width:'+width+'%">').join("")+'</colgroup><thead><tr>'+headers.map(label=>'<th scope="col">'+esc(label)+'</th>').join("")+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(value=>'<td>'+esc(value)+'</td>').join("")+'</tr>').join("")+'</tbody></table>';
 }
 export function renderForm(model,logoSrc){
   const {cfg,jo,parts,items,materials}=model;
+  const {current,headers,fields}=layoutFor(model);
   const [formNumber,formRevision]=formReference(cfg);
   return '<article class="form-paper" style="font-family:&quot;'+esc(cfg.font.replace(/[^a-zA-Z0-9 ,_-]/g,""))+'&quot;,serif;font-size:'+Number(cfg.fontSize)+'pt"><header class="form-header">'+
     (logoSrc?'<img src="'+esc(logoSrc)+'" alt="Company logo">':"")+'<h2>'+esc(cfg.company)+'</h2><h3>'+esc(cfg.title)+'</h3>'+
     '<div class="form-number">'+esc(formNumber)+'</div><div class="form-revision">'+esc(formRevision)+'</div></header>'+
-    (jo.demo?'<p><strong>DEMONSTRATION DATA</strong></p>':"")+(jo.cancelledAt?'<p><strong>CANCELLED — '+esc(jo.cancellationReason)+'</strong></p>':"")+
+    (jo.demo?'<p><strong>DEMONSTRATION DATA</strong></p>':"")+(jo.cancelledAt?'<p><strong>'+esc(cancelledLabel(jo))+'</strong></p>':"")+
     (parts.includes("info")?'<section><h3>'+partLabels.info+'</h3>'+infoRows(model).map(([label,value])=>'<div><strong>'+esc(label)+'</strong> '+esc(value)+'</div>').join("")+
       paperTable(itemHeaders,items.map(row=>[row.position,itemDescription(row),row.qty]),[9,75,16])+'<p><strong>Total Qty '+esc(model.total)+'</strong></p></section>':"")+
     (parts.includes("raw")?'<section><h3>'+partLabels.raw+'</h3>'+paperTable(materialHeaders,materials.map(row=>[row.name,row.code,date(row.date,model)]),[40,35,25])+'</section>':"")+
     (parts.includes("process")?'<section><h3>'+partLabels.process+'</h3>'+items.map(item=>
       '<div class="part-heading"><h3>'+esc(itemHeading(item))+'</h3><p>Planned Qty '+esc(item.qty)+' pcs</p></div>'+
-      paperTable(processHeaders,item.processes.map(processCells),[19,7,11,13,12,11,27])+
-      item.processes.filter(process=>process.criteria||process.isFinal).map(process=>'<p style="white-space:pre-wrap">'+esc(process.name+" — "+inspectionText(process))+'</p>').join("")
+      paperTable(headers,item.processes.map(process=>processCells(process,fields)),current?[16,6,10,11,15,12,9,21]:[19,7,11,13,12,11,27],current?"form-process-table":"")+
+      item.processes.map(process=>{
+        const details=inspectionText(process,current);
+        return details?'<p style="white-space:pre-wrap">'+esc(process.name+" — "+details)+'</p>':"";
+      }).join("")
     ).join("")+'</section>':"")+
     '<footer><div class="signatures"><div>Issued By / Date ____________________</div><div>Verified By / Date ____________________</div></div><p>Job Order '+esc(jo.number)+'</p></footer></article>';
 }
 
 // Equal outer columns center the document headings while keeping the right-hand Remarks column wide.
-const widths=[26,7,11,14,12,10,26];
-const allCols=[[1,7]];
-const headerCols=[[2,6],[7,7]];
-const infoCols=[[1,2],[3,7]];
-const itemCols=[[1,1],[2,6],[7,7]];
-const rawCols=[[1,3],[4,5],[6,7]];
-const processCols=widths.map((_,i)=>[i+1,i+1]);
+function layoutFor(model){
+  const current=model.processLayout===2;
+  const widths=current?[23,6,10,11,15,11,9,23]:[26,7,11,14,12,10,26];
+  const last=widths.length;
+  return {current,widths,last,allCols:[[1,last]],headerCols:[[2,last-1],[last,last]],
+    infoCols:[[1,2],[3,last]],itemCols:[[1,1],[2,last-1],[last,last]],
+    rawCols:current?[[1,4],[5,6],[7,8]]:[[1,3],[4,5],[6,7]],
+    processCols:widths.map((_,i)=>[i+1,i+1]),
+    headers:current?processHeaders:processHeaders.filter(label=>label!=="Criteria"),
+    fields:current?processFields:processFields.filter(field=>field!=="criteria")};
+}
 const border={style:"thin",color:{argb:"FF000000"}};
 const maxRowHeight=389;
 const maxCellLength=32767;
@@ -113,6 +131,7 @@ function limitCell(value){
 }
 export function formRows(model){
   const {cfg,jo,parts,items,materials}=model;
+  const {current,widths,last,allCols,infoCols,itemCols,rawCols,processCols,headers,fields}=layoutFor(model);
   const pages=[];
   let page,height;
   function nextPage(){page=[];pages.push(page);height=0;}
@@ -123,7 +142,19 @@ export function formRows(model){
   function measure(values,columns,min=0,cap=maxRowHeight){
     const lines=Math.max(1,...values.map((value,i)=>{
       const available=charsPerLine(columns[i]);
-      return String(value??"").split("\n").reduce((count,line)=>count+Math.max(1,Math.ceil(line.length/available)),0);
+      return String(value??"").split("\n").reduce((count,line)=>{
+        if(!current) return count+Math.max(1,Math.ceil(line.length/available));
+        let wrapped=1, used=0;
+        for(const word of line.trim().split(/\s+/)){
+          if(used&&used+1+word.length>available){wrapped++;used=0;}
+          if(used) used+=1;
+          used+=word.length;
+          const extra=Math.max(0,Math.ceil(used/available)-1);
+          wrapped+=extra;
+          used-=extra*available;
+        }
+        return count+wrapped;
+      },0);
     }));
     return Math.min(cap,Math.max(min,lines*(cfg.fontSize+3)+6));
   }
@@ -145,7 +176,7 @@ export function formRows(model){
   }
   nextPage();
   if(jo.demo) put(["DEMONSTRATION DATA"],allCols,{bold:true});
-  if(jo.cancelledAt) put(["CANCELLED — "+jo.cancellationReason],allCols,{bold:true});
+  if(jo.cancelledAt) put([cancelledLabel(jo)],allCols,{bold:true});
   if(parts.includes("info")){
     ensure(52);section("info");
     for(const pair of infoRows(model)){
@@ -160,7 +191,7 @@ export function formRows(model){
       put(values,itemCols,{grid:true});
     }
     ensure(27,()=>section("info"));
-    put(["Total Qty",model.total],[[1,6],[7,7]],{grid:true,bold:true});
+    put(["Total Qty",model.total],[[1,last-1],[last,last]],{grid:true,bold:true});
   }
   if(parts.includes("raw")){
     ensure(80);section("raw",materialHeaders,rawCols);
@@ -173,18 +204,18 @@ export function formRows(model){
   if(parts.includes("process")){
     const appendices=[];
     for(const item of items){
-      const repeat=()=>section("process",processHeaders,processCols,()=>{
+      const repeat=()=>section("process",headers,processCols,()=>{
         put([itemHeading(item)],allCols,{bold:true});
         put(["Planned Qty "+item.qty+" pcs"]);
       });
       const first=item.processes[0];
-      ensure(100+(first?measure(processCells(first),processCols):0));
+      ensure(100+(first?measure(processCells(first,fields),processCols):0));
       repeat();
       for(const process of item.processes){
-        const cells=processCells(process);
+        const cells=processCells(process,fields);
         ensure(measure(cells,processCols),repeat);
         put(cells.map(limitCell),processCols,{grid:true});
-        const details=inspectionText(process);
+        const details=inspectionText(process,current);
         if(details){
           ensure(measure([details],allCols),repeat);
           put([details]);
@@ -194,7 +225,7 @@ export function formRows(model){
     }
     for(const {item,process} of appendices){
       const label=()=>{put(["Print continuation — "+itemHeading(item)+" / "+process.name],allCols,{bold:true,min:26});};
-      const longFields=processFields.slice(1).filter((field,i)=>String(process[field]??"").length>maxCellLength||
+      const longFields=fields.slice(1).filter((field,i)=>String(process[field]??"").length>maxCellLength||
         measure([process[field]],[processCols[i+1]],0,Infinity)>maxRowHeight);
       ensure(70);label();
       const lineWidth=charsPerLine(allCols[0]);
@@ -208,7 +239,7 @@ export function formRows(model){
           return lines;
         });
         for(let index=0;index<entries.length;index+=pageLines){
-          const caption=processHeaders[processFields.indexOf(field)]+(index===0?" (full text)":" (continued)");
+          const caption=headers[fields.indexOf(field)]+(index===0?" (full text)":" (continued)");
           const text=caption+"\n"+entries.slice(index,index+pageLines).join("\n");
           ensure(measure([text],allCols),label);
           put([text],allCols,{grid:true});
@@ -217,7 +248,7 @@ export function formRows(model){
     }
   }
   ensure(38);
-  put(["Issued By / Date __________________","Verified By / Date __________________"],[[1,4],[5,7]],{min:33});
+  put(["Issued By / Date __________________","Verified By / Date __________________"],[[1,4],[5,last]],{min:33});
   return pages;
 }
 export function createExcelForm(Excel,model,logo){
@@ -225,8 +256,9 @@ export function createExcelForm(Excel,model,logo){
   book.creator=model.cfg.company;
   book.title=model.cfg.title+" — "+model.jo.number;
   const {cfg}=model;
+  const {widths,last,headerCols,allCols}=layoutFor(model);
   const [formNumber,formRevision]=formReference(cfg);
-  const centerWidth=widths.slice(1,6).reduce((total,width)=>total+width,0);
+  const centerWidth=widths.slice(1,-1).reduce((total,width)=>total+width,0);
   const headerHeight=(value,fontSize,width)=>Math.max(fontSize+8,
     String(value).split("\n").reduce((lines,line)=>lines+Math.max(1,Math.ceil(line.length/(width*11/fontSize))),0)*(fontSize+3)+4);
   const imageId=logo?book.addImage({base64:logo.data,extension:logo.extension}):null;
@@ -267,11 +299,11 @@ export function createExcelForm(Excel,model,logo){
     write([cfg.title,formRevision],headerCols,{...headerStyle,height:titleHeight,fontSizes:[16,referenceFont]});
     write(["Job Order "+model.jo.number+(index?" • Continued":"")],allCols,{height:20,bold:true,center:true});
     if(logo){
-      const scale=Math.min(96/logo.width,((companyHeight+titleHeight)*4/3-4)/logo.height);
+      const scale=Math.min(96/logo.width,(widths[0]*7-8)/logo.width,((companyHeight+titleHeight)*4/3-4)/logo.height);
       sheet.addImage(imageId,{tl:{col:0.06,row:0.12},ext:{width:logo.width*scale,height:logo.height*scale},editAs:"oneCell"});
     }
     for(const row of rows) write(row.values,row.columns,row);
-    sheet.pageSetup.printArea="A1:G"+sheet.rowCount;
+    sheet.pageSetup.printArea="A1:"+String.fromCharCode(64+last)+sheet.rowCount;
   }
   return book;
 }

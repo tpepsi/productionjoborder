@@ -1,1 +1,1 @@
-{"private":true,"type":"module","scripts":{"test":"node --test tests/core.test.js"}}
+{"private":true,"type":"module","scripts":{"test":"node --test tests/core.test.js"},"devDependencies":{"fake-indexeddb":"^6.2.9"}}
