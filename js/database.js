@@ -97,6 +97,7 @@ export const get = (name,id)=>transaction([name],"readonly",tx=>tx.get(name,id))
 export const config = async()=>({...defaults,...await get("settings","config")});
 export const audit = (tx,action,entityId,detail={})=>tx.add("auditLogs",{id:uid(),action,entityId,detail,createdAt:now()});
 export const stamped = (record,old={})=>({...record,createdAt:old.createdAt??now(),updatedAt:now()});
+export const isMaterialUsageRecord = row=>row?.source==="material-usage";
 export const stateOf = dataset => dataset.settings.find(row=>row.id==="state");
 export const liveOutputs = dataset => {
   const batches = new Set(dataset.productionImports.filter(row=>row.status==="Imported").map(row=>row.id));
@@ -160,7 +161,8 @@ export function validateBackup(backup){
   for(const [store,fields] of Object.entries(links)){
     for(const row of data[store]){
       for(const [field,parent] of Object.entries(fields)){
-        const optional=["bomId","processId","allocationVersion","replacesId","replacedBy","sourceBomId","resolvesExceptionId","resolvedOutputId"].includes(field) && !(store==="bomItems" && field==="bomId");
+        const optional=(store==="rawMaterialRecords" && isMaterialUsageRecord(row)) ||
+          (["bomId","processId","allocationVersion","replacesId","replacedBy","sourceBomId","resolvesExceptionId","resolvedOutputId"].includes(field) && !(store==="bomItems" && field==="bomId"));
         if((row[field] || !optional) && !ids[parent].has(row[field])) throw new Error("Broken "+store+" relationship for "+field+".");
       }
     }

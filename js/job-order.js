@@ -1,5 +1,7 @@
 import {transaction, audit, stamped, changeInputs, confirmed, fifoStores, productionChanged, watchProduction} from "./database.js";
 import {reviewAllocationChange, updateAllocation} from "./fifo-engine.js";
+import {releasedRouting, routingStores} from "./routing-revision.js";
+import {mountItemRouting} from "./process-routing.js";
 import {esc, uid, now, today, str, normalize, integer, parseDate, sum, num, fmtDate, inRange, orderStatus, field, selectField, textArea, options, datalist, card, table, button, actionId, badge, formData, errorIf, guarded, notify, exportTables, group} from "./utils.js";
 
 export const categories=["Make to Stock","Customer Order","Mixed"];
@@ -35,7 +37,7 @@ export function validateOrder(input){
 export async function saveOrder(input,approval){
   const record=validateOrder(input);
   const numberKey=record.number.toUpperCase();
-  const saved=await transaction([...fifoStores,"salesOrderReferences","bomHeaders","auditLogs"],"readwrite",async tx=>{
+  const saved=await transaction([...fifoStores,...routingStores,"salesOrderReferences","bomHeaders","auditLogs"],"readwrite",async tx=>{
     const old=record.id ? await tx.get("jobOrders",record.id) : undefined;
     errorIf(record.id && (!old || old.revision!==record.revision),"This Job Order changed. Reopen it before saving.");
     errorIf(old?.cancelledAt,"Cancelled Job Orders are closed for editing.");
@@ -66,8 +68,10 @@ export async function saveOrder(input,approval){
       const before=pastItems.find(row=>row.id===item.id);
       errorIf(before?.retiredAt,"A retired item cannot be reused.");
       errorIf(!before && await tx.get("jobOrderItems",item.id),"This item ID already belongs to another order.");
-      const {refs,...fields}=item;
-      await tx.put("jobOrderItems",stamped({...fields,joId:id,position:i+1,bomId:before?.bomId??""},before));
+      const {refs,routingSnapshot:_,...fields}=item;
+      const routingSnapshot=before?.productKey===item.productKey?before.routingSnapshot:await releasedRouting(tx,item,parseDate(jo.issueDate));
+      await tx.put("jobOrderItems",stamped({...fields,joId:id,position:i+1,bomId:before?.bomId??"",
+        ...(routingSnapshot?{routingSnapshot}:{})},before));
       for(const ref of refs){
         const beforeRef=pastRefs.find(row=>row.id===ref.id);
         await tx.add("salesOrderReferences",stamped({...ref,id:ref.id||uid(),joId:id,itemId:item.id},beforeRef));
@@ -182,7 +186,20 @@ export async function mount(root){
       table(["No.","Product Code","Qty"],itemRows,"Add a product item.")+suggestions+(mode==="edit"?referencePanel:"")+'</fieldset>'+(mode==="view"?referencePanel:"")+
       '<div class="actions">'+(mode==="edit"?button(draft.id?"Update Job Order":"Save Job Order","save-order","primary")+button("Clear","clear")+button("Cancel","close","bare"):"")+
       (draft.id?button("Export","export","secondary",actionId(draft.id)):"")+'</div></form>'+
-      (history.length?'<details><summary>Revision and change history</summary>'+table(["Date","Change","Revision"],history.map(row=>[esc(fmtDate(row.createdAt)),esc(row.action),esc(row.detail.revision??row.detail.after?.revision??"")]))+'</details>':""));
+      (history.length?'<details><summary>Revision and change history</summary>'+table(["Date","Change","Revision"],history.map(row=>[esc(fmtDate(row.createdAt)),esc(row.action),esc(row.detail.revision??row.detail.after?.revision??"")]))+'</details>':"")+
+      (draft.id&&mode==="view"?'<details id="jo-routing"><summary>Item routing snapshots</summary><div></div></details>':""));
+    const routing=editor.querySelector("#jo-routing");
+    if(routing) routing.ontoggle=guarded(async()=>{
+      if(!routing.open||routing.dataset.loaded) return;
+      routing.dataset.loaded="true";
+      const id=draft.id;
+      try{
+        await mountItemRouting(routing.querySelector("div"),id,async saved=>{
+          if(draft.id===id&&mode==="view") draft.revision=saved.revision;
+          await refresh();listing();
+        });
+      }catch(error){delete routing.dataset.loaded;throw error;}
+    });
     totals();
     editor.querySelector("form").oninput=event=>{if(event.target.name!=="activeLine"){capture();totals();}};
     editor.querySelector("form").onchange=event=>{
@@ -291,7 +308,12 @@ export async function mount(root){
     if(action==="remove-ref") draft.items[active].refs.splice(Number(id),1);
     editorView();
   });
-  editorView();listing();
+  const routingOrder=new URLSearchParams(location.search).get("routing");
+  if(data.jobOrders.some(row=>row.id===routingOrder)){
+    load(routingOrder,"view");
+    editor.querySelector("#jo-routing").open=true;
+  }else editorView();
+  listing();
   watchProduction(guarded(async()=>{await refresh();listing();}));
 }
 

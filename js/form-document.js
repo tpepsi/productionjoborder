@@ -1,5 +1,6 @@
 import {itemAllocation} from "./fifo-engine.js";
-import {fmtDate, esc, sum, key, group} from "./utils.js";
+import {processesForItem, isWeldingProcess, isFinalProcess, requiresInspection} from "./routing-revision.js";
+import {fmtDate, parseDate, esc, sum, key, group} from "./utils.js";
 
 export const partLabels={info:"Part 1 — Job Order Information",raw:"Part 2 — Raw Material Information",process:"Part 3 — Production Process Record"};
 export const itemHeaders=["No.","Product Code","Qty"];
@@ -25,8 +26,7 @@ export function weldingDetails(allocations,issueDate=""){
   };
 }
 export function buildFormModel({jo,allItems,selected,parts,selection,mapping,manual,inspections,materials,blankRows,
-  includeMaster,includeOrderDetails=false,products,references,allocations,cfg}){
-  const welding=selection.find(process=>isWelding(process.name));
+  includeMaster,includeOrderDetails=false,products,references,allocations,cfg,working=false}){
   const allocationsByItem=group(allocations.filter(row=>row.joId===undefined||row.joId===jo.id),row=>row.itemId);
   const items=allItems.filter(row=>selected.includes(row.id)).map(item=>{
     const matching=products.filter(row=>row.productKey===item.productKey);
@@ -36,20 +36,21 @@ export function buildFormModel({jo,allItems,selected,parts,selection,mapping,man
       .map(row=>[row.customer,row.so,row.qty&&"Qty "+row.qty].filter(Boolean).join(" / ")):[];
     const matched=allocationsByItem.get(item.id)??[];
     const matchedQty=sum(matched);
-    const processes=selection.filter(row=>isWelding(row.name)?row===welding:mapping[row.id]?.includes(item.id)).map(process=>{
+    const processes=processesForItem(item,selection,mapping).map(process=>{
+      const welding=isWeldingProcess(process),final=isFinalProcess(process);
       const actual={...manual[key(item.id,process.id)]};
       const hasActualQty=actual.qty!==undefined&&actual.qty!==null&&actual.qty!=="";
-      const suggestedQty=process!==welding&&!hasActualQty?matchedQty||undefined:undefined;
-      const qty=hasActualQty?Number(actual.qty):suggestedQty;
+      const suggestedQty=!welding&&!hasActualQty?matchedQty||undefined:undefined;
+      const qty=hasActualQty?Number(actual.qty):working?undefined:suggestedQty;
       const verification=inspections[key(item.id,process.id)]??{};
-      const generated=process===welding?weldingDetails(matched,jo.issueDate):{};
-      return {...actual,id:process.id,name:process.name,qty,suggestedQty,criteria:actual.criteria??defaultCriteria(process.name),
+      const generated=welding&&(matched.length||!working)?weldingDetails(matched,jo.issueDate):{};
+      return {...actual,id:process.id,name:process.name,qty,suggestedQty,criteria:actual.criteria??(process.routed?process.criteria:defaultCriteria(process.name)),
         criteriaReference:process.criteria??"",...generated,
-        acceptance:isFinal(process.name)?verification:{},isWelding:isWelding(process.name),isFinal:isFinal(process.name)};
+        acceptance:requiresInspection(process)?verification:{},isWelding:welding,isFinal:final};
     });
     return {...item,master,customers,processes};
   });
-  return {jo,parts,items,includeOrderDetails,processLayout:2,total:sum(items),materials:[...materials,...Array.from({length:blankRows},()=>({name:"",code:"",date:""}))],
+  return {jo,parts,items,includeOrderDetails,processLayout:2,...(working?{working}:{}),total:sum(items),materials:[...materials,...Array.from({length:blankRows},()=>({name:"",code:"",date:""}))],
     cfg:{company:cfg.company,title:cfg.title,formNumber:cfg.formNumber,formRevision:cfg.formRevision,paper:cfg.paper,
       font:cfg.font,fontSize:cfg.fontSize,dateFormat:cfg.dateFormat}};
 }
@@ -59,8 +60,8 @@ export function formReference(cfg){
   const legacy=reference.match(/^(.*?)\s+((?:revision|rev)(?:\.\s*|\s+|(?=\d)).+)$/i);
   return legacy?[legacy[1],legacy[2]]:[reference,""];
 }
-const date=(value,model)=>fmtDate(value,model.cfg.dateFormat);
-export const itemHeading=item=>"Item "+String(item.position).padStart(2,"0")+": "+item.productCode;
+const date=(value,model)=>fmtDate(parseDate(value),model.cfg.dateFormat);
+export const itemHeading=item=>"Item "+String(item.position).padStart(2,"0")+": "+(item.productCode??"");
 export function infoRows(model){
   const {jo}=model;
   const rows=[["Job Order No.",jo.number],["Date",date(jo.issueDate,model)],["Issued By",jo.issuedBy]];
@@ -77,10 +78,13 @@ function inspectionText(process,current){
     process.isFinal&&"Acceptance criteria reference: "+(process.acceptance?.reference||"____________________"),
     process.isFinal&&"Actual result: "+(process.acceptance?.result||"____________________"),
     process.isFinal&&"Authorized release: "+(process.acceptance?.release||"____________________"),
-    process.isFinal&&"Release date: "+(process.acceptance?.date||"____________________")
+    process.isFinal&&"Release date: "+(process.acceptance?.date||"____________________"),
+    !process.isFinal&&process.acceptance?.reference&&"Acceptance criteria reference: "+process.acceptance.reference,
+    !process.isFinal&&process.acceptance?.result&&"Actual result: "+process.acceptance.result
   ].filter(Boolean).join("\n");
 }
 const cancelledLabel=jo=>"CANCELLED"+(jo.cancellationReason?.trim()?" — "+jo.cancellationReason:"");
+const workingLabel="Incomplete working record";
 function paperTable(headers,rows,widths,classes=""){
   return '<table'+(classes?' class="'+classes+'"':"")+'><colgroup>'+widths.map(width=>'<col style="width:'+width+'%">').join("")+'</colgroup><thead><tr>'+headers.map(label=>'<th scope="col">'+esc(label)+'</th>').join("")+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(value=>'<td>'+esc(value)+'</td>').join("")+'</tr>').join("")+'</tbody></table>';
 }
@@ -103,7 +107,8 @@ export function renderForm(model,logoSrc){
         return details?'<p style="white-space:pre-wrap">'+esc(process.name+" — "+details)+'</p>':"";
       }).join("")
     ).join("")+'</section>':"")+
-    '<footer><div class="signatures"><div>Issued By / Date ____________________</div><div>Verified By / Date ____________________</div></div><p>Job Order '+esc(jo.number)+'</p></footer></article>';
+    '<footer><div class="signatures"><div>Issued By / Date ____________________</div><div>Verified By / Date ____________________</div></div><p>Job Order '+esc(jo.number)+
+    (model.working?' · '+workingLabel:"")+'</p></footer></article>';
 }
 
 // Equal outer columns center the document headings while keeping the right-hand Remarks column wide.
@@ -254,7 +259,8 @@ export function formRows(model){
 export function createExcelForm(Excel,model,logo){
   const book=new Excel.Workbook();
   book.creator=model.cfg.company;
-  book.title=model.cfg.title+" — "+model.jo.number;
+  const orderNo=String(model.jo.number??"");
+  book.title=model.cfg.title+" — "+orderNo;
   const {cfg}=model;
   const {widths,last,headerCols,allCols}=layoutFor(model);
   const [formNumber,formRevision]=formReference(cfg);
@@ -268,7 +274,7 @@ export function createExcelForm(Excel,model,logo){
       views:[{showGridLines:false}],
       pageSetup:{paperSize:cfg.paper==="Letter Portrait"?1:9,orientation:"portrait",fitToPage:true,fitToWidth:1,fitToHeight:0,
         showGridLines:false,margins:{left:0.28,right:0.28,top:0.35,bottom:0.4,header:0.15,footer:0.18},printTitlesRow:"1:3",horizontalCentered:true},
-      headerFooter:{oddFooter:"&LJob Order "+model.jo.number.replace(/&/g,"&&")+"&RPage "+(index+1)+" of "+pages.length}
+      headerFooter:{oddFooter:"&LJob Order "+orderNo.replace(/&/g,"&&")+(model.working?"&C"+workingLabel:"")+"&RPage "+(index+1)+" of "+pages.length}
     });
     sheet.columns=widths.map(width=>({width}));
     function write(values,columns,style={}){
@@ -297,7 +303,7 @@ export function createExcelForm(Excel,model,logo){
     const titleHeight=Math.max(headerHeight(cfg.title,16,centerWidth),headerHeight(formRevision,referenceFont,widths.at(-1)));
     write([cfg.company,formNumber],headerCols,{...headerStyle,height:companyHeight,fontSizes:[14,referenceFont]});
     write([cfg.title,formRevision],headerCols,{...headerStyle,height:titleHeight,fontSizes:[16,referenceFont]});
-    write(["Job Order "+model.jo.number+(index?" • Continued":"")],allCols,{height:20,bold:true,center:true});
+    write(["Job Order "+orderNo+(index?" • Continued":"")],allCols,{height:20,bold:true,center:true});
     if(logo){
       const scale=Math.min(96/logo.width,(widths[0]*7-8)/logo.width,((companyHeight+titleHeight)*4/3-4)/logo.height);
       sheet.addImage(imageId,{tl:{col:0.06,row:0.12},ext:{width:logo.width*scale,height:logo.height*scale},editAs:"oneCell"});

@@ -5,6 +5,7 @@ const groups=[
     ["dashboard","index.html","Dashboard","▦"],
     ["job-order","job-order.html","Batch Job Order","▤"],
     ["welding-output","welding-output.html","Welding Production Output","⚒"],
+    ["material-usage","material-usage.html","Raw Material Usage Record","▤"],
     ["fifo","fifo-allocation.html","FIFO Matching Record","⇄"],
     ["form-export","form-export.html","Job Order Form Export","▧"]
   ]],["Master Data",[
@@ -20,6 +21,7 @@ const descriptions={
   dashboard:"Review job order progress, welding output and allocation activity.",
   "job-order":"Create and manage consolidated production orders with multiple items.",
   "welding-output":"Review monthly workbook imports and analyze daily production records.",
+  "material-usage":"Maintain and import raw material usage records.",
   fifo:"View automatic Welding matches and unallocated output.",
   "form-export":"Prepare the controlled Job Order form for Excel export or printing.",
   "product-master":"Maintain product families, SKU details and drawing references.",
