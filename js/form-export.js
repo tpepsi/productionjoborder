@@ -1,44 +1,62 @@
 import {transaction, confirmed, stamped, audit, stateOf, watchProduction, isMaterialUsageRecord} from "./database.js";
 import {reconcileSavedAllocation} from "./fifo-engine.js";
-import {processesForItem, requiresInspection, isWeldingProcess, isFinalProcess} from "./routing-revision.js";
-import {partLabels, defaultCriteria, weldingDetails, buildFormModel, renderForm, createExcelForm, resolveLogo, itemHeading, formReference} from "./form-document.js";
+import {processesForItem, savedItemRoute, requiresInspection, isWeldingProcess, isFinalProcess} from "./routing-revision.js";
+import {partLabels, controlItem, weldingDetails, buildFormModel, renderForm, createExcelForm, resolveLogo, itemHeading, formReference} from "./form-document.js";
+import {categories, initialRoute, categoryRoute, addProcess, changeProcesses} from "./form-processes.js";
 import {checkMissingRecords} from "./form-records.js";
-import {esc, uid, key, str, sum, group, num, fmtDate, parseDate, inRange, orderStatus, card, table, button, actionId, field, selectField, idOptions, options, formData, errorIf, guarded, notify, busy, excelJS, sheetJS, xlsxType, download, fileName, now, today} from "./utils.js";
+import {esc, uid, key, str, normalize, sum, group, num, fmtDate, parseDate, inRange, orderStatus, card, table, button, actionId, field, selectField, idOptions, options, formData, errorIf, guarded, notify, busy, excelJS, sheetJS, xlsxType, download, fileName, now, today} from "./utils.js";
 
 const formStores=["jobOrderItems","salesOrderReferences","products","processes","rawMaterialRecords","formSettings","processRecords","inspectionRecords"];
 const liveStores=["jobOrders","settings","fifoAllocations","allocationVersions","generatedFormHistory"];
 const masterStores=["products","processes"];
-const actualFields=[["qty","Actual Qty","number","min=0 step=any"],["operator","Operator","text",""],["date","Actual Date","date",""],["criteria","Criteria","text",""],["result","Output OK/NG","text",""],["defect","Defect","text",""],["remarks","Remarks","textarea",""]];
+const actualFields=[["qty","Actual Qty","number","min=0 step=any"],["operator","Operator","text",""],["date","Actual Date","date",""],["result","Output OK/NG","text",""],["defect","Defect","text",""],["remarks","Remarks","textarea",""]];
 const inspectionFields=[["reference","Acceptance criteria reference","text"],["result","Actual inspection result","text"],["release","Authorized release","text"],["date","Release date","date"]];
 const persistedFields=snapshot=>({
   joId:snapshot.jo.id,selected:snapshot.selected,parts:snapshot.parts,selection:snapshot.selection,
   mapping:snapshot.mapping,custom:snapshot.custom,blankRows:snapshot.blankRows,includeMaster:snapshot.includeMaster,
-  includeOrderDetails:snapshot.includeOrderDetails
+  includeOrderDetails:snapshot.includeOrderDetails,itemRoutes:snapshot.itemRoutes??{},excludedMaterialIds:snapshot.excludedMaterialIds??[]
 });
 const activeProcesses=data=>data.processes.filter(row=>row.active).sort((a,b)=>a.code.localeCompare(b.code)).map(({id,name,criteria})=>({id,name,criteria}));
 const formParts=()=>Object.keys(partLabels);
 const batchSize=5;
 const missingSummary=missing=>missing.slice(0,6).join(", ")+(missing.length>6?" and "+(missing.length-6)+" more":"");
 
-function savedFormInput(data,jo,cfg){
+const orderKey=value=>str(value).toUpperCase();
+// Imported usage may have only the JO number and product code. Keep it separate from editable JO rows.
+export async function usageByOrder(tx){
+  const records=await tx.all("rawMaterialRecords");
+  const usage=records.filter(row=>isMaterialUsageRecord(row)&&!row.removedAt)
+    .map(({id,joId,joNumber,itemId,productCode,name,code,date})=>({id,joId,joNumber,itemId,productKey:normalize(productCode),name,code,date}));
+  return group(usage,row=>orderKey(row.joNumber));
+}
+export function matchMaterials(usage,jo,items,selected){
+  const included=items.filter(item=>selected.includes(item.id));
+  return (usage.get(orderKey(jo.number))??[]).filter(row=>{
+    if(row.joId&&row.joId!==jo.id) return false;
+    if(!row.itemId&&!row.productKey) return true;
+    return included.some(item=>(!row.itemId||item.id===row.itemId)&&(!row.productKey||item.productKey===row.productKey));
+  }).map(({id,name,code,date})=>({id,name,code,date}));
+}
+
+export function savedFormInput(data,jo,cfg){
   const allItems=data.jobOrderItems.filter(row=>row.joId===jo.id&&!row.retiredAt).sort((a,b)=>a.position-b.position);
   const existing=data.formSettings.find(row=>row.joId===jo.id);
   const ids=new Set(allItems.map(row=>row.id));
   const custom=existing?.custom??[];
   const available=[...activeProcesses(data),...custom];
-  const selection=existing?[...existing.selection]:cfg.defaultProcesses.map(id=>available.find(row=>row.id===id)).filter(Boolean);
+  const selection=existing?[...existing.selection]:cfg.defaultProcesses.map(id=>available.find(row=>row.id===id)).filter(row=>row&&!isFinalProcess(row));
   const mapping=existing?Object.fromEntries(Object.entries(existing.mapping).map(([id,values])=>[id,values.filter(value=>ids.has(value))])):
     Object.fromEntries(selection.map(row=>[row.id,[...ids]]));
   return {allItems,selected:existing?existing.selected.filter(id=>ids.has(id)):[...ids],parts:existing?[...existing.parts]:formParts(),
     custom,selection,mapping,blankRows:existing?.blankRows??cfg.blankRows,includeMaster:existing?.includeMaster??false,
-    includeOrderDetails:existing?.includeOrderDetails??false,
+    includeOrderDetails:existing?.includeOrderDetails??false,itemRoutes:existing?.itemRoutes??{},excludedMaterialIds:existing?.excludedMaterialIds??[],
     materials:data.rawMaterialRecords.filter(row=>row.joId===jo.id&&!isMaterialUsageRecord(row)).sort((a,b)=>a.position-b.position).map(row=>({...row})),
     manual:Object.fromEntries(data.processRecords.filter(row=>row.joId===jo.id).map(row=>[key(row.itemId,row.processId),{...row.values}])),
     inspections:Object.fromEntries(data.inspectionRecords.filter(row=>row.joId===jo.id).map(row=>[key(row.itemId,row.processId),{...row.values}])),
     expectedRevision:existing?.recordVersion??""};
 }
 
-async function readBatchForms(ids,cfg,state,allocations){
+async function readBatchForms(ids,cfg,state,allocations,usage){
   return transaction(["jobOrders","settings",...formStores],"readonly",async tx=>{
     const live=await tx.get("settings","state");
     errorIf(live.activeVersion!==state.activeVersion||live.inputToken!==state.inputToken,"Welding allocations changed. Run the batch export again.");
@@ -49,7 +67,8 @@ async function readBatchForms(ids,cfg,state,allocations){
       errorIf(!jo,"A selected Job Order is unavailable. Run the batch export again.");
       const data={products,processes,...Object.fromEntries(rows)};
       const input=savedFormInput(data,jo,cfg);
-      return {...input,jo,selected:input.selected.length?input.selected:input.allItems.map(row=>row.id),parts:input.parts.length?input.parts:formParts(),
+      const selected=input.selected.length||input.parts.length===1&&input.parts.includes("raw")?input.selected:input.allItems.map(row=>row.id);
+      return {...input,jo,selected,matchedMaterials:matchMaterials(usage,jo,input.allItems,selected),parts:input.parts.length?input.parts:formParts(),
         products,references:data.salesOrderReferences,allocations:allocations.get(id)??[],allocationVersion:state.activeVersion,inputToken:state.inputToken,cfg};
     }));
   });
@@ -78,17 +97,19 @@ export async function saveFormData(snapshot,expectedRevision){
     const previousManual=await tx.by("processRecords","joId",jo.id);
     const previousInspections=await tx.by("inspectionRecords","joId",jo.id);
     for(const item of allItems.filter(row=>snapshot.selected.includes(row.id))){
-      for(const process of processesForItem(item,snapshot.selection,snapshot.mapping)){
+      for(const process of processesForItem(item,snapshot.selection,snapshot.mapping,snapshot.itemRoutes)){
         const pair=key(item.id,process.id);
         const id=pair;
         const actual=manual[pair]??{};
         const existing=previousManual.find(row=>row.id===id);
         const verification=inspections[pair]??{};
         const priorVerification=previousInspections.find(row=>row.id===id);
-        const common={id,joId:jo.id,itemId:item.id,processId:process.id,processName:process.name};
-        if(actual.criteria!==undefined||Object.values(actual).some(value=>value!==""&&value!==null)) await tx.put("processRecords",stamped({...common,values:actual},existing));
-        else if(existing) await tx.del("processRecords",id);
-        if(requiresInspection(process)){
+        const common={id,joId:jo.id,itemId:item.id,processId:process.id,processName:process.originalName??process.name};
+        if(manual[pair]&&JSON.stringify(actual)!==JSON.stringify(existing?.values)){
+          if(actual.criteria!==undefined||Object.values(actual).some(value=>value!==""&&value!==null)) await tx.put("processRecords",stamped({...common,values:actual},existing));
+          else if(existing) await tx.del("processRecords",id);
+        }
+        if(inspections[pair]&&JSON.stringify(verification)!==JSON.stringify(priorVerification?.values)){
           if(Object.values(verification).some(Boolean)) await tx.put("inspectionRecords",stamped({...common,values:verification},priorVerification));
           else if(priorVerification) await tx.del("inspectionRecords",id);
         }
@@ -102,12 +123,35 @@ export async function saveFormData(snapshot,expectedRevision){
 export async function mount(root,cfg){
   await reconcileSavedAllocation({reviewHistorical:true});
   let data;
-  let jo=null,allItems=[],selected=[],parts=[],selection=[],mapping={},custom=[],materials=[],manual={},inspections={};
+  let jo=null,allItems=[],selected=[],parts=[],selection=[],mapping={},custom=[],materials=[],manual={},inspections={},itemRoutes={};
+  let editingItem,excludedMaterialIds=[];
+  const dirtyRoutes=new Set();
   let expectedRevision="",blankRows=cfg.blankRows,includeMaster=false,includeOrderDetails=false,loadRequest=0;
   let exporting=false;
   const selectedOrders=new Set();
-  const baseProcesses=()=>activeProcesses(data);
-  const assignedCount=id=>(mapping[id]??[]).filter(itemId=>selected.includes(itemId)).length;
+  const catalog=()=>[...activeProcesses(data),...custom,...selection];
+  const matchedMaterials=()=>matchMaterials(data.usage,jo,allItems,selected);
+  const routeFor=item=>savedItemRoute(item,itemRoutes)??initialRoute(item,selection,mapping,catalog(),manual);
+  function editRoute(){
+    const route=routeFor(editingItem);
+    dirtyRoutes.add(editingItem.id);
+    itemRoutes[editingItem.id]=route;
+    return route;
+  }
+  function processSources(){
+    const records=[...data.processRecords,...data.inspectionRecords].filter(row=>row.itemId===editingItem.id);
+    return [...processesForItem(editingItem,selection,mapping),
+      ...records.map(row=>({id:row.processId,name:row.processName})),...catalog(),...routeFor(editingItem).rows];
+  }
+  function applyCategory(category){
+    if(!category) return;
+    const warnings=[];
+    if(dirtyRoutes.has(editingItem.id)) warnings.push("This will replace unsaved process adjustments.");
+    if(editingItem.routingSnapshot) warnings.push("This overrides the approved routing for this form only. The routing snapshot stays unchanged.");
+    if(warnings.length&&!confirm([...warnings,"Apply "+category+" to "+itemHeading(editingItem)+"?"].join("\n\n"))) return;
+    itemRoutes[editingItem.id]=categoryRoute(routeFor(editingItem),category,processSources());
+    dirtyRoutes.delete(editingItem.id);
+  }
   root.innerHTML='<div id="form-config"></div><details id="batch-export" class="card"><summary>Batch Job Order Export</summary>'+
     '<p class="muted">Batch exports use saved form settings and records.</p><form id="batch-filters" class="grid">'+
     field("Start Issue Date","start","","date")+field("End Issue Date","end","","date")+field("Job Order No.","search")+
@@ -119,15 +163,16 @@ export async function mount(root,cfg){
   const batch=root.querySelector("#batch-export"),batchFilter=batch.querySelector("form"),selectAll=batch.querySelector("#batch-select-all");
   const logoPreview=cfg.logo||"./assets/logo.png";
   async function readLive(id,includeForm=false){
-    return transaction(includeForm?[...liveStores,...formStores]:liveStores,"readonly",async tx=>{
+    return transaction(includeForm?[...liveStores,...formStores]:[...liveStores,"rawMaterialRecords"],"readonly",async tx=>{
       const state=await tx.get("settings","state");
-      const [jobOrders,fifoAllocations,version,generatedFormHistory,records]=await Promise.all([
+      const [jobOrders,fifoAllocations,version,generatedFormHistory,usage,records]=await Promise.all([
         tx.all("jobOrders"),state.activeVersion?tx.by("fifoAllocations","versionId",state.activeVersion):[],
         state.activeVersion?tx.get("allocationVersions",state.activeVersion):null,
         id?tx.by("generatedFormHistory","joId",id):[],
+        id?usageByOrder(tx):new Map(),
         includeForm&&id?Promise.all(formStores.map(async store=>[store,await (masterStores.includes(store)?tx.all(store):tx.by(store,"joId",id))])):[]
       ]);
-      return {...Object.fromEntries(records),jobOrders,fifoAllocations,allocationVersions:version?[version]:[],generatedFormHistory,settings:[state]};
+      return {...Object.fromEntries(records),jobOrders,fifoAllocations,allocationVersions:version?[version]:[],generatedFormHistory,usage,settings:[state]};
     });
   }
   async function load(id){
@@ -142,7 +187,9 @@ export async function mount(root,cfg){
     preview.hidden=true;
     renderBatch();
     if(!jo){render(true);return;}
-    ({allItems,selected,parts,selection,mapping,custom,materials,manual,inspections,blankRows,includeMaster,includeOrderDetails,expectedRevision}=savedFormInput(data,jo,cfg));
+    ({allItems,selected,parts,selection,mapping,custom,materials,excludedMaterialIds,manual,inspections,itemRoutes,blankRows,includeMaster,includeOrderDetails,expectedRevision}=savedFormInput(data,jo,cfg));
+    dirtyRoutes.clear();
+    editingItem=null;
     render(true);
   }
   const sortedOrders=()=>[...data.jobOrders].sort((a,b)=>str(b.issueDate).localeCompare(str(a.issueDate))||b.sequence-a.sequence);
@@ -177,10 +224,12 @@ export async function mount(root,cfg){
   function snapshot(){
     const materialRows=materials.filter(row=>str(row.name)||str(row.code)||row.date);
     errorIf(materialRows.some(row=>row.date&&!parseDate(row.date)),"Enter valid raw material received dates.");
-    const assigned={...mapping};
-    for(const process of selection.filter(isWeldingProcess)) assigned[process.id]=[...selected];
+    for(const item of allItems){
+      const route=savedItemRoute(item,itemRoutes);
+      errorIf(route?.rows.some(row=>!str(row.name)),"Enter a name for every process on "+itemHeading(item)+".");
+    }
     for(const item of allItems.filter(row=>selected.includes(row.id))){
-      for(const process of processesForItem(item,selection,assigned)){
+      for(const process of processesForItem(item,selection,mapping,itemRoutes)){
         const pair=key(item.id,process.id),row=manual[pair]??{},inspection=inspections[pair]??{};
         errorIf(row.qty!==""&&row.qty!==undefined&&row.qty!==null&&(!Number.isFinite(Number(row.qty))||Number(row.qty)<0),"Actual Qty must be a nonnegative number.");
         errorIf((row.date&&!parseDate(row.date))||(inspection.date&&!parseDate(inspection.date)),"Enter valid actual production and release dates.");
@@ -188,7 +237,7 @@ export async function mount(root,cfg){
     }
     errorIf(!Number.isInteger(blankRows)||blankRows<0||blankRows>50,"Enter 0 to 50 raw material handwriting rows.");
     const state=stateOf(data);
-    return {jo,allItems,selected,parts,selection,mapping:assigned,custom,manual,inspections,materials:materialRows,blankRows,includeMaster,includeOrderDetails,
+    return {jo,allItems,selected,parts,selection,mapping,custom,itemRoutes,manual,inspections,materials:materialRows,matchedMaterials:matchedMaterials(),excludedMaterialIds,blankRows,includeMaster,includeOrderDetails,
       products:data.products,references:data.salesOrderReferences.filter(row=>row.joId===jo.id),
       allocations:confirmed(data).filter(row=>row.joId===jo.id),allocationVersion:state.activeVersion,inputToken:state.inputToken,cfg};
   }
@@ -204,7 +253,7 @@ export async function mount(root,cfg){
   function refreshReminder(){
     const target=editor.querySelector("#record-reminder");
     if(!target) return;
-    const issues=checkMissingRecords({jo,allItems,materials,manual,inspections,allocations:confirmed(data).filter(row=>row.joId===jo.id)});
+    const issues=checkMissingRecords({jo,allItems,materials,matchedMaterials:matchedMaterials(),manual,inspections,selection,mapping,itemRoutes,allocations:confirmed(data).filter(row=>row.joId===jo.id)});
     const open=target.querySelector("details")?.open;
     target.innerHTML=issues.records.length?'<details '+(open?"open":"")+(issues.working?' class="notice warn"':"")+'> <summary>'+
       esc(issues.missing.length?"Missing Records: "+missingSummary(issues.missing):issues.working?"Incomplete working record":"Record status")+
@@ -228,6 +277,40 @@ export async function mount(root,cfg){
       (excess.length?'<p class="muted">'+num(sum(excess))+' units of unallocated Welding output for these product codes.</p>':"");
   }
   const checked=value=>value?"checked":"";
+  function processEditor(chosen){
+    const route=routeFor(editingItem);
+    const locked=editingItem.routingSnapshot&&!savedItemRoute(editingItem,itemRoutes);
+    const {category,rows}=route;
+    const scope=chosen.length>1?selectField("Job Order item","process-item",optionsForItems()):"";
+    function optionsForItems(){
+      return chosen.map(item=>'<option value="'+esc(item.id)+'" '+(item===editingItem?"selected":"")+'>'+esc(itemHeading(item))+'</option>').join("");
+    }
+    const categoryPicker='<div class="actions">'+scope+
+      selectField("Process Category","process-category",options(categories,category,locked?"Approved routing":"Choose a category"))+
+      (category?button("Reset to Default Category","reset-category"):"")+
+      (editingItem.routingSnapshot?button(locked?"Customize for this form":"Use approved routing",locked?"customize-route":"restore-route"):"")+'</div>';
+    const actions=locked?'<p class="muted">Using approved routing. Changes here apply only to this item’s form.</p>':
+      '<div class="actions">'+button("Select All","all-processes")+button("Clear Selection","clear-processes")+
+      field("Process name","custom-process","","text","maxlength=80")+button("Add Process","custom")+'</div>';
+    return categoryPicker+'<h3>Process Selection</h3>'+actions+
+      table(["Select","Process","Control Item","Actions"],rows.map((row,i)=>{
+        const id=esc(row.id),attrs=actionId(row.id);
+        return [
+          '<input type="checkbox" aria-label="Select process '+(i+1)+'" data-process="'+id+'" '+checked(row.selected)+(locked?" disabled":"")+'>',
+          locked?esc(row.name):'<input aria-label="Process name '+(i+1)+'" data-process-name="'+id+'" value="'+esc(row.name)+'">',
+          locked?esc(row.criteria):'<textarea aria-label="Control Item '+(i+1)+'" rows="2" data-control-item="'+id+'">'+esc(row.criteria)+'</textarea>',
+          locked?"":'<div class="actions">'+button("Up","process-up","mini bare",attrs+(i===0?" disabled":""))+
+            button("Down","process-down","mini bare",attrs+(i===rows.length-1?" disabled":""))+
+            button("Remove","remove-process","mini danger",attrs)+'</div>'
+        ];
+      }),"Choose a category or add a process.");
+  }
+  const materialCheckbox=row=>'<input type="checkbox" aria-label="Include '+esc(row.name||"raw material")+' in export" data-include-material="'+esc(row.id)+'" '+checked(!excludedMaterialIds.includes(row.id))+'>';
+  function usageTable(){
+    const rows=matchedMaterials();
+    return rows.length?'<p class="muted">Matched from Raw Material Usage</p>'+
+      table(["Select","Raw Material","Code","Date Received"],rows.map(row=>[materialCheckbox(row),esc(row.name),esc(row.code),esc(fmtDate(row.date))])):"";
+  }
   const openDetails=()=>new Set([...editor.querySelectorAll("details[data-panel][open]")].map(node=>node.dataset.panel));
   function render(resetPanels=false){
     if(preview.dataset.mode==="current") preview.hidden=true;
@@ -237,52 +320,45 @@ export async function mount(root,cfg){
     const orderList=sortedOrders();
     const picker=card("Select Job Order",selectField("Job Order","order",idOptions(orderList,row=>(row.number||"Missing Job Order No.")+" · "+fmtDate(parseDate(row.issueDate))+(row.demo?" · DEMO":"")+(row.cancelledAt?" · Cancelled":""),jo?.id,"Choose a saved Job Order")));
     if(!jo){editor.innerHTML=picker;return;}
-    const opts=card("Items and form parts",'<div class="actions">'+button("Select All Items","all-items")+button("Clear Item Selection","clear-items")+'<strong>'+selected.length+' selected · '+num(sum(allItems.filter(row=>selected.includes(row.id))))+' pcs</strong></div><div class="grid">'+
-      allItems.map(row=>'<label class="checkbox"><input type="checkbox" data-item="'+esc(row.id)+'" '+checked(selected.includes(row.id))+'>'+esc(itemHeading(row))+' · '+num(row.qty)+' pcs</label>').join("")+
-      '</div><div class="actions">'+Object.entries(partLabels).map(([id,label])=>'<label class="checkbox"><input type="checkbox" data-part="'+id+'" '+checked(parts.includes(id))+'>'+esc(label)+'</label>').join("")+'</div>'+
+    const opts=card("Item Selection",'<div class="actions">'+button("Select All","all-items")+button("Clear Selection","clear-items")+'<strong>'+selected.length+' selected · '+num(sum(allItems.filter(row=>selected.includes(row.id))))+' pcs</strong></div><div class="grid">'+
+      allItems.map(row=>'<label class="checkbox"><input type="checkbox" data-item="'+esc(row.id)+'" '+checked(selected.includes(row.id))+'>'+esc(itemHeading(row))+' · '+num(row.qty)+' pcs</label>').join("")+'</div>')+
+      card("Form Parts Selection",'<div class="actions">'+Object.entries(partLabels).map(([id,label])=>'<label class="checkbox"><input type="checkbox" data-part="'+id+'" '+checked(parts.includes(id))+'>'+esc(label)+'</label>').join("")+'</div>'+
       panel("document","Optional document details",'<div class="grid">'+
         '<label class="checkbox"><input type="checkbox" id="include-order-details" '+checked(includeOrderDetails)+'>Include order category, customer / SO, target date and remarks</label>'+
         '<label class="checkbox"><input type="checkbox" id="include-master" '+checked(includeMaster)+'>Include drawing and material master details</label></div>'));
-    const hasUnconfirmed=allItems.some(item=>!item.routingSnapshot);
-    const routingInfo=table(["Item","Routing Revision","Effective Date","Process Sequence"],allItems.filter(item=>selected.includes(item.id)).map(item=>{
+    const chosen=allItems.filter(item=>selected.includes(item.id));
+    if(!chosen.includes(editingItem)) editingItem=chosen[0];
+    const routingInfo=table(["Item","Routing Revision","Effective Date","Process Sequence"],chosen.map(item=>{
       const route=item.routingSnapshot;
       return [esc(itemHeading(item)),esc(route?.revision??"Awaiting confirmation"),esc(fmtDate(route?.effectiveDate)),
         esc(route?.steps.map(step=>step.name).join(" → "))];
     }),"Select a Job Order item.");
-    const catalog=[...new Map([...baseProcesses(),...custom,...selection].map(row=>[row.id,row])).values()];
     const processChooser=card("Production processes",routingInfo+'<p><a href="./job-order.html?routing='+encodeURIComponent(jo.id)+'">View or confirm JO routing</a></p>'+
-      (hasUnconfirmed?'<p class="muted">Manual process selections apply to items awaiting routing confirmation.</p><div class="actions">'+button("Select All Processes","all-processes")+button("Clear Process Selection","clear-processes")+'</div>'+
-      '<div class="grid">'+catalog.map(process=>'<label class="checkbox"><input type="checkbox" data-process="'+esc(process.id)+'" '+checked(selection.some(row=>row.id===process.id))+'>'+esc(process.name)+'</label>').join("")+'</div>'+
-      panel("process-options","Process assignments, routing and sequence",
-        '<div class="actions">'+field("Custom process name","custom-process","","text","maxlength=80")+button("Add Custom Process","custom")+'</div>'+
-        table(["Sequence","Process","Assign to Items","Actions"],selection.map((process,i)=>[
-          esc(i+1),esc(process.name),isWeldingProcess(process)?"Items awaiting routing confirmation":panel("assign-"+process.id,assignedCount(process.id)+' selected items',
-          '<div class="actions">'+button("All Selected Items","process-all","mini secondary",actionId(process.id))+button("Clear Assignment","process-clear","mini bare",actionId(process.id))+'</div>'+
-          allItems.filter(item=>selected.includes(item.id)&&!item.routingSnapshot).map(item=>'<label class="checkbox"><input type="checkbox" data-assign="'+esc(process.id)+'" data-assigned-item="'+esc(item.id)+'" '+checked(mapping[process.id]?.includes(item.id))+'>'+esc(itemHeading(item))+'</label>').join("<br>")),
-        '<div class="actions">'+button("Up","process-up","mini bare",actionId(process.id)+(i===0?" disabled":""))+button("Down","process-down","mini bare",actionId(process.id)+(i===selection.length-1?" disabled":""))+'</div>'
-        ]),"Select the processes to include in Part 3.")):""));
-    const materialCard=card("Raw material information",table(["Raw Material","Code","Date Received","Actions"],materials.map((row,i)=>[
+      (editingItem?processEditor(chosen):""));
+    const materialCard=card("Raw Material Information",'<div class="actions">'+button("Select All","all-materials")+button("Clear Selection","clear-materials")+'</div>'+
+      '<div id="matched-materials">'+usageTable()+'</div>'+table(["Select","Raw Material","Code","Date Received","Actions"],materials.map((row,i)=>[
+      materialCheckbox(row),
       '<input aria-label="Raw Material '+(i+1)+'" data-material="'+i+'" data-value="name" value="'+esc(row.name)+'">',
       '<input aria-label="Material Code '+(i+1)+'" data-material="'+i+'" data-value="code" value="'+esc(row.code)+'">',
       '<input aria-label="Date Received '+(i+1)+'" type="date" data-material="'+i+'" data-value="date" value="'+esc(row.date)+'">',
       button("Remove Raw Material","remove-material","mini danger",actionId(i))
-    ]),"No raw material entries saved for this order.")+'<div class="actions">'+button("Add Raw Material","add-material")+field("Blank rows for handwriting","blankRows",blankRows,"number","min=0 max=50 step=1")+'</div>');
+    ]),"No manual raw material entries.")+'<div class="actions">'+button("Add Raw Material","add-material")+field("Blank rows for handwriting","blankRows",blankRows,"number","min=0 max=50 step=1")+'</div>');
     const matches=allocationsByItem();
     const actualCard=panel("actual","Manual process and inspection records",
       allItems.filter(row=>selected.includes(row.id)).map(item=>{
-        const applicable=processesForItem(item,selection,mapping);
+        const applicable=processesForItem(item,selection,mapping,itemRoutes);
         return applicable.length?panel("actual-"+item.id,itemHeading(item),
           applicable.map(process=>{
             const pair=key(item.id,process.id),actual=manual[pair]??{},verification=inspections[pair]??{};
             const welding=isWeldingProcess(process);
-            const controls=(welding?actualFields.filter(([f])=>["criteria","result","defect"].includes(f)):actualFields).map(([name,label,type,attrs])=>{
+            const controls=(welding?actualFields.filter(([f])=>["result","defect"].includes(f)):actualFields).map(([name,label,type,attrs])=>{
               const meta='data-actual="'+esc(pair)+'" data-value="'+name+'"';
-              const value=name==="criteria"?actual.criteria??(process.routed?process.criteria:defaultCriteria(process.name)):actual[name];
+              const value=actual[name];
               const suggestion=name==="qty"?'<small class="muted" data-suggested-item="'+esc(item.id)+'">'+esc(suggestedText(sum(matches.get(item.id)??[])))+'</small>':"";
               return '<label class="field">'+esc(label)+(type==="textarea"?'<textarea '+meta+'>'+esc(value)+'</textarea>':'<input '+meta+' type="'+type+'" value="'+esc(value)+'" '+attrs+'>')+suggestion+'</label>';
             }).join("");
-            const inspection=requiresInspection(process)?'<div class="grid">'+(isFinalProcess(process)?inspectionFields:inspectionFields.slice(0,2)).map(([name,label,type])=>'<label class="field">'+esc(label)+'<input data-inspection="'+esc(pair)+'" data-value="'+name+'" type="'+type+'" value="'+esc(verification[name])+'"></label>').join("")+'</div>':"";
-            return '<div class="card"><h3>'+esc(process.name)+'</h3>'+(process.criteria?'<p class="muted">Inspection criteria '+esc(process.criteria)+'</p>':"")+
+            const inspection=requiresInspection(process)||inspections[pair]?'<div class="grid">'+(isFinalProcess(process)?inspectionFields:inspectionFields.slice(0,2)).map(([name,label,type])=>'<label class="field">'+esc(label)+'<input data-inspection="'+esc(pair)+'" data-value="'+name+'" type="'+type+'" value="'+esc(verification[name])+'"></label>').join("")+'</div>':"";
+            return '<div class="card"><h3 data-record-name="'+esc(pair)+'">'+esc(process.name)+'</h3><p class="muted">Control Item <span data-record-control="'+esc(pair)+'">'+esc(controlItem(process,actual))+'</span></p>'+
               '<div class="grid">'+controls+'</div>'+inspection+'</div>';
           }).join("")):"";
       }).join("")||'<p class="empty">No applicable process records for the selected items.</p>',"card");
@@ -308,10 +384,12 @@ export async function mount(root,cfg){
     const fresh=await readLive(id);
     if(request!==loadRequest||id!==jo?.id||editor.getAttribute("aria-busy")==="true") return;
     const newest=stateOf(fresh),previous=stateOf(data);
+    const usageChanged=jo&&JSON.stringify(data.usage.get(orderKey(jo.number)))!==JSON.stringify(fresh.usage.get(orderKey(jo.number)));
     data={...data,...fresh};
     renderBatch();
     if(!jo){render();return;}
     editor.querySelector("#welding-matching").innerHTML=weldingPreview(openDetails());
+    editor.querySelector("#matched-materials").innerHTML=usageTable();
     const matches=allocationsByItem();
     for(const hint of editor.querySelectorAll("[data-suggested-item]")){
       hint.textContent=suggestedText(sum(matches.get(hint.dataset.suggestedItem)??[]));
@@ -319,11 +397,21 @@ export async function mount(root,cfg){
     refreshReminder();
     const history=editor.querySelector("#form-history");
     if(history) history.innerHTML=historyTable([...data.generatedFormHistory].sort((a,b)=>b.createdAt.localeCompare(a.createdAt)));
-    if((newest.activeVersion!==previous.activeVersion||newest.inputToken!==previous.inputToken)&&preview.dataset.mode==="current") preview.hidden=true;
+    if((usageChanged||newest.activeVersion!==previous.activeVersion||newest.inputToken!==previous.inputToken)&&preview.dataset.mode==="current") preview.hidden=true;
   }
   function toggle(array,id,on){return on?[...new Set([...array,id])]:array.filter(value=>value!==id);}
   root.oninput=event=>{
-    const e=event.target,{material,actual,inspection,value}=e.dataset;
+    const e=event.target,{material,actual,inspection,value,processName,controlItem}=e.dataset;
+    if(processName||controlItem){
+      const row=editRoute().rows.find(row=>row.id===(processName||controlItem));
+      row[processName?"name":"criteria"]=e.value;
+      const attr=processName?"data-record-name":"data-record-control";
+      const heading=editor.querySelector('['+attr+'="'+CSS.escape(key(editingItem.id,row.id))+'"]');
+      if(heading) heading.textContent=e.value;
+      if(preview.dataset.mode==="current") preview.hidden=true;
+      refreshReminder();
+      return;
+    }
     if((e.name==="blankRows"||material!==undefined||actual||inspection)&&preview.dataset.mode==="current") preview.hidden=true;
     if(e.name==="blankRows") blankRows=e.value===""?NaN:Number(e.value);
     if(material!==undefined) materials[Number(material)][value]=e.value;
@@ -332,7 +420,7 @@ export async function mount(root,cfg){
     if(material!==undefined||actual||inspection) refreshReminder();
   };
   root.onchange=guarded(async event=>{
-    const element=event.target,{item,part,process,assign,assignedItem}=element.dataset;
+    const element=event.target,{item,part,process,includeMaterial}=element.dataset;
     if(element===selectAll){
       const rows=batchRows();
       for(const row of rows){
@@ -347,24 +435,23 @@ export async function mount(root,cfg){
       updateBatchSelection(batchRows());return;
     }
     if(element.name==="order"){await load(element.value);return;}
+    if(includeMaterial){
+      excludedMaterialIds=toggle(excludedMaterialIds,includeMaterial,!element.checked);
+      if(preview.dataset.mode==="current") preview.hidden=true;
+      return;
+    }
     if(element.id==="include-master"||element.id==="include-order-details"){
       if(element.id==="include-master") includeMaster=element.checked;
       else includeOrderDetails=element.checked;
       if(preview.dataset.mode==="current") preview.hidden=true;
       return;
     }
-    if(item){
-      selected=toggle(selected,item,element.checked);
-      if(element.checked) for(const row of selection) if(!mapping[row.id]?.length) mapping[row.id]=[item];
-    }else if(part) parts=toggle(parts,part,element.checked);
-    else if(process){
-      if(element.checked){
-        const entry=[...baseProcesses(),...custom].find(row=>row.id===process);
-        if(entry){selection.push(entry);mapping[entry.id]=allItems.map(row=>row.id);}
-      }else selection=selection.filter(row=>row.id!==process);
-    }else if(assign){
-      mapping[assign]=toggle(mapping[assign]??[],assignedItem,element.checked);
-    }else return;
+    if(item) selected=toggle(selected,item,element.checked);
+    else if(part) parts=toggle(parts,part,element.checked);
+    else if(element.name==="process-item") editingItem=allItems.find(row=>row.id===element.value);
+    else if(element.name==="process-category") applyCategory(element.value);
+    else if(process) editRoute().rows.find(row=>row.id===process).selected=element.checked;
+    else return;
     render();
   });
   function generationEntry(model,snap){
@@ -458,10 +545,11 @@ export async function mount(root,cfg){
     errorIf(rows.length>65535,"Too many Job Orders for one ZIP. Export filtered groups.");
     const ids=rows.map(row=>row.id),state=stateOf(data),allocations=group(confirmed(data),row=>row.joId),asOf=today();
     const planning=new Map(),warnings=[];
+    const usage=await transaction(["rawMaterialRecords"],"readonly",usageByOrder);
     const progress=message=>document.querySelector("#busy span").textContent=message;
     await busy("Checking Job Order records…",async()=>{
       for(let offset=0;offset<ids.length;offset+=batchSize){
-        for(const snap of await readBatchForms(ids.slice(offset,offset+batchSize),cfg,state,allocations)){
+        for(const snap of await readBatchForms(ids.slice(offset,offset+batchSize),cfg,state,allocations,usage)){
           const issues=checkMissingRecords(snap,asOf);
           planning.set(snap.jo.id,{revision:snap.jo.revision,formVersion:snap.expectedRevision,working:issues.working});
           if(issues.working) warnings.push((snap.jo.number||"Job Order without a number")+" — "+(issues.missing.length?missingSummary(issues.missing):"incomplete records"));
@@ -477,7 +565,7 @@ export async function mount(root,cfg){
       let logo,buffer,name,totalBytes=0;
       try{logo=await resolveLogo(cfg);}catch{}
       for(let offset=0;offset<ids.length;offset+=batchSize){
-        const forms=await readBatchForms(ids.slice(offset,offset+batchSize),cfg,state,allocations);
+        const forms=await readBatchForms(ids.slice(offset,offset+batchSize),cfg,state,allocations,usage);
         for(const snap of forms){
           const planned=planning.get(snap.jo.id);
           errorIf(planned.revision!==snap.jo.revision||planned.formVersion!==snap.expectedRevision,"A Job Order or its saved form settings changed. Run the batch export again.");
@@ -523,6 +611,7 @@ export async function mount(root,cfg){
     if(action==="save"){
       const existing=await saveFormData(snapshot(),expectedRevision);
       expectedRevision=existing.recordVersion;
+      dirtyRoutes.clear();
       notify("Form settings, raw materials and process records saved.");
       return;
     }
@@ -548,28 +637,28 @@ export async function mount(root,cfg){
       else await currentForm(action);
       return;
     }
-    if(action==="all-items"){
-      selected=allItems.map(row=>row.id);
-      for(const row of selection) if(!mapping[row.id]?.length) mapping[row.id]=[...selected];
-    }
+    if(action==="all-items") selected=allItems.map(row=>row.id);
     if(action==="clear-items") selected=[];
-    if(action==="all-processes"){
-      selection=[...new Map([...selection,...baseProcesses(),...custom].map(row=>[row.id,row])).values()];
-      for(const row of selection) mapping[row.id]=allItems.map(item=>item.id);
+    if(action==="all-materials"||action==="clear-materials"){
+      const excluded=new Set(excludedMaterialIds);
+      for(const row of [...matchedMaterials(),...materials]){
+        if(action==="clear-materials") excluded.add(row.id);
+        else excluded.delete(row.id);
+      }
+      excludedMaterialIds=[...excluded];
     }
-    if(action==="clear-processes") selection=[];
+    if(action==="reset-category") applyCategory(routeFor(editingItem).category);
+    if(action==="customize-route"&&confirm("Customize this item for this form only? Its approved routing will stay unchanged.")) editRoute();
+    if(action==="restore-route"&&confirm("Replace the form selection with this item’s approved routing?")){
+      delete itemRoutes[editingItem.id];
+      dirtyRoutes.add(editingItem.id);
+    }
     if(action==="custom"){
-      const name=str(editor.querySelector('[name="custom-process"]').value);
-      errorIf(!name,"Enter a custom process name.");
-      errorIf([...baseProcesses(),...custom,...selection].some(row=>row.name.toLowerCase()===name.toLowerCase()),"A process with this name already exists.");
-      const process={id:uid(),name,criteria:""};
-      custom.push(process);selection.push(process);mapping[process.id]=allItems.map(row=>row.id);
+      const name=editor.querySelector('[name="custom-process"]').value;
+      addProcess(editRoute(),name,processSources());
     }
-    if(action==="process-all") mapping[id]=[...selected];
-    if(action==="process-clear") mapping[id]=[];
-    if(action==="process-up"||action==="process-down"){
-      const i=selection.findIndex(row=>row.id===id),j=i+(action==="process-up"?-1:1);
-      if(i>=0&&j>=0&&j<selection.length) [selection[i],selection[j]]=[selection[j],selection[i]];
+    if(["all-processes","clear-processes","process-up","process-down","remove-process"].includes(action)){
+      changeProcesses(editRoute(),action,id);
     }
     if(action==="add-material") materials.push({id:uid(),name:"",code:"",date:""});
     if(action==="remove-material"&&confirm("Remove this raw material entry from the form?")) materials.splice(Number(id),1);

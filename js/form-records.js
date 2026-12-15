@@ -4,7 +4,7 @@ import {group, integer, key, parseDate, str, sum, today} from "./utils.js";
 const has=value=>Boolean(str(value));
 const validDate=value=>Boolean(parseDate(value));
 
-export function checkMissingRecords({jo,allItems,materials,manual,inspections,allocations},asOf=today()){
+export function checkMissingRecords({jo,allItems,materials,matchedMaterials=[],manual,inspections,allocations,selection=[],mapping={},itemRoutes},asOf=today()){
   const records=[];
   const dueDate=parseDate(jo.target)||parseDate(jo.issueDate);
   const due=!dueDate||asOf>=dueDate;
@@ -25,7 +25,7 @@ export function checkMissingRecords({jo,allItems,materials,manual,inspections,al
     add("Job Order","Product Code",label,has(item.productCode),false);
     add("Job Order","Planned Qty",label,integer(item.qty),false);
     add("Routing","Routing snapshot",label,Boolean(item.routingSnapshot),false,!cancelled);
-    const processes=processesForItem(item,[],{});
+    const processes=processesForItem(item,selection,mapping,itemRoutes);
     if(!processes.length){
       if(item.routingSnapshot||cancelled) add("Production / Inspection","Process records",label,false,false,false);
       else records.push({type:"Production / Inspection",name:"Process records",item:label,status:"Awaiting routing"});
@@ -47,7 +47,7 @@ export function checkMissingRecords({jo,allItems,materials,manual,inspections,al
       add("Inspection",process.name,label,inspectionComplete,inspectionRequired&&inspectionPresent,inspectionRequired&&!cancelled,due||productionComplete);
     }
   }
-  const rawRows=materials.filter(row=>has(row.name)||has(row.code)||has(row.date));
+  const rawRows=[...matchedMaterials,...materials].filter(row=>has(row.name)||has(row.code)||has(row.date));
   add("Raw Material","Raw material information","",rawRows.length>0&&rawRows.every(row=>has(row.name)&&has(row.code)&&validDate(row.date)),
     rawRows.length>0,!cancelled,due||productionStarted);
   const missing=[...new Set(records.filter(row=>row.status==="Missing").map(row=>row.name))];

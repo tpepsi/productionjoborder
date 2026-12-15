@@ -1,6 +1,6 @@
 import {read, transaction, stamped, audit, isMaterialUsageRecord, productionChanged, watchProduction} from "./database.js";
 import {fingerprint} from "./excel-import.js";
-import {esc, uid, now, str, normalize, parseDate, fmtDate, inRange, group, key, field, selectField, options, card, table, button, actionId, formData, errorIf, guarded, notify, busy, sheetJS, exportTables} from "./utils.js";
+import {esc, uid, now, str, normalize, parseDate, fmtDate, inRange, group, key, field, selectField, options, datalist, card, table, button, actionId, formData, errorIf, guarded, notify, busy, sheetJS, exportTables} from "./utils.js";
 
 const columns=[
   ["usageDate","Usage Date"],["joNumber","Job Order No."],["name","Raw Material"],["code","Material Code"],
@@ -136,9 +136,18 @@ export async function importUsage(rows,name,buffer,{allowMatchingWorkbook=false}
   return result;
 }
 
+function usageMatch(row,jo,items){
+  if(!jo||(row.joId&&row.joId!==jo.id)) return {matchStatus:"Unmatched",matchReason:"Job Order No. not found."};
+  const productKey=normalize(row.productCode);
+  if((productKey||row.itemId)&&!items.some(item=>!item.retiredAt&&(!row.itemId||item.id===row.itemId)&&(!productKey||item.productKey===productKey))){
+    return {matchStatus:"Unmatched",matchReason:"Product Code not found on this Job Order."};
+  }
+  return {matchStatus:"Matched",matchReason:""};
+}
+
 export async function saveUsage(input,expected){
   const fields=cleanUsage(input);
-  const saved=await transaction(recordStores,"readwrite",async tx=>{
+  const saved=await transaction([...recordStores,"jobOrders","jobOrderItems"],"readwrite",async tx=>{
     const old=expected?await tx.get("rawMaterialRecords",expected.id):null;
     errorIf(expected&&(!isMaterialUsageRecord(old)||old.removedAt||version(old)!==version(expected)),"This usage record changed. Reopen it before saving.");
     const id=old?.id??uid();
@@ -146,8 +155,9 @@ export async function saveUsage(input,expected){
     if(old&&(textKey(old.joNumber)!==textKey(after.joNumber)||normalize(old.productCode)!==normalize(after.productCode))){
       delete after.joId;
       delete after.itemId;
-      delete after.matchStatus;
     }
+    const jo=await tx.find("jobOrders","numberKey",textKey(after.joNumber));
+    Object.assign(after,usageMatch(after,jo,jo?await tx.by("jobOrderItems","joId",jo.id):[]));
     await tx.put("rawMaterialRecords",after);
     await audit(tx,old?"Material usage edited":"Material usage added",id,{before:old,after});
     return after;
@@ -172,7 +182,7 @@ export function materialSheet(rows){
 }
 
 export async function mount(root){
-  let data,draft=null;
+  let data,draft=null,orders,itemsByOrder;
   root.innerHTML=card("Usage records",'<div class="actions">'+button("Add Record","add","primary")+
     '<label class="field">Excel workbook<input id="usage-file" type="file" accept=".xlsx,.xls"></label>'+button("Import Excel","import")+
     button("Download Template","template")+button("Export All Records","all")+button("Export Filtered Records","filtered")+'</div>'+
@@ -190,11 +200,17 @@ export async function mount(root){
       textKey(row.code).includes(textKey(code))&&(status!=="Possible duplicates"||repeated.has(row.id))
     ).sort((a,b)=>b.usageDate.localeCompare(a.usageDate)||a.joNumber.localeCompare(b.joNumber));
   }
+  function statusText(row,duplicate){
+    if(row.removedAt) return "Removed";
+    const jo=orders.get(textKey(row.joNumber));
+    const {matchStatus,matchReason}=usageMatch(row,jo,itemsByOrder.get(jo?.id)??[]);
+    return [matchStatus,matchReason,duplicate?"Possible duplicate":""].filter(Boolean).join(" · ");
+  }
   function list(){
     const repeated=duplicates();
     root.querySelector("#usage-list").innerHTML=table([...columns.map(([,label])=>esc(label)),"Status","Actions"],filtered(repeated).map(row=>[
       ...columns.map(([field])=>esc(dateField(field)?fmtDate(row[field]):row[field])),
-      row.removedAt?"Removed":repeated.has(row.id)?"Possible duplicate":"",
+      esc(statusText(row,repeated.has(row.id))),
       (row.removedAt?"":'<div class="actions">'+button("Edit","edit","mini secondary",actionId(row.id))+button("Remove","remove","mini danger",actionId(row.id))+'</div>')+
       (row.importId?'<details><summary>Import source</summary><p>'+esc([row.importFile,row.sheet,row.rowNumber?"Row "+row.rowNumber:""].filter(Boolean).join(" / "))+
         '</p><pre style="white-space:pre-wrap">'+esc(JSON.stringify(row.original??row.importValues,null,2))+'</pre></details>':"")
@@ -206,18 +222,37 @@ export async function mount(root){
         '<details><summary>View details</summary><pre style="white-space:pre-wrap">'+esc(JSON.stringify(row.detail,null,2))+'</pre></details>'
       ]),"No changes recorded.");
   }
-  async function refresh(){data=await read(...recordStores);list();}
+  function productOptions(){
+    const jo=orders.get(textKey(editor.querySelector('[name="joNumber"]').value));
+    const items=itemsByOrder.get(jo?.id)??[];
+    editor.querySelector("#usage-products").innerHTML=datalist("usage-product-codes",items.map(item=>item.productCode));
+  }
+  function orderOptions(){
+    editor.querySelector("#usage-orders").innerHTML=datalist("usage-jo-numbers",data.jobOrders.map(jo=>jo.number));
+    productOptions();
+  }
+  async function refresh(){
+    data=await read(...recordStores,"jobOrders","jobOrderItems");
+    orders=new Map(data.jobOrders.map(jo=>[textKey(jo.number),jo]));
+    itemsByOrder=group(data.jobOrderItems.filter(item=>!item.retiredAt),item=>item.joId);
+    if(draft) orderOptions();
+    list();
+  }
   function close(){editor.replaceChildren();draft=null;}
   function edit(row){
     draft=row;
-    editor.innerHTML='<form><div class="grid">'+editable.map(([name,label],index)=>field(label,name,row[name],dateField(name)?"date":"text",index<5?"required":"")).join("")+
-      '</div><div class="actions"><button class="primary">Save Record</button>'+button("Cancel","close")+'</div></form>';
+    const lists={joNumber:"usage-jo-numbers",productCode:"usage-product-codes"};
+    editor.innerHTML='<form><div class="grid">'+editable.map(([name,label],index)=>field(label,name,row[name],dateField(name)?"date":"text",
+      (index<5?"required ":"")+(lists[name]?'list="'+lists[name]+'" autocomplete="off"':""))).join("")+
+      '</div><div id="usage-orders"></div><div id="usage-products"></div><div class="actions"><button class="primary">Save Record</button>'+button("Cancel","close")+'</div></form>';
+    orderOptions();
+    editor.querySelector('[name="joNumber"]').oninput=productOptions;
     editor.querySelector("form").onsubmit=guarded(async event=>{
       event.preventDefault();
-      await saveUsage(formData(event.currentTarget),row.id?row:undefined);
+      const saved=await saveUsage(formData(event.currentTarget),row.id?row:undefined);
       if(draft===row) close();
       await refresh();
-      notify("Material usage record saved.");
+      notify(saved.matchReason?"Record saved as Unmatched. "+saved.matchReason:"Material usage record saved.");
     });
     editor.querySelector("input").focus();
   }

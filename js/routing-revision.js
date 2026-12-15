@@ -102,17 +102,30 @@ export async function saveItemRouting(jo,item,draft,reason){
 
 export const isWeldingProcess=process=>process.welding??processKind(process.name)==="welding";
 export const isFinalProcess=process=>process.final??processKind(process.name)==="final";
-export const requiresInspection=process=>isFinalProcess(process)||(process.routed&&Boolean(str(process.criteria)));
+export const requiresInspection=process=>isFinalProcess(process)||(process.routed&&Boolean(str(process.criteriaReference??process.criteria)));
 
-export function processesForItem(item,selection,mapping){
+// A form override is valid only for the product and routing revision it was edited against.
+export function savedItemRoute(item,itemRoutes){
+  const route=itemRoutes?.[item.id];
+  if(route && route.version===(item.routingSnapshot?.version??"") && route.productKey===item.productKey) return route;
+}
+
+export function processesForItem(item,selection,mapping,itemRoutes){
+  const override=savedItemRoute(item,itemRoutes);
+  if(override){
+    const selected=override.rows.filter(row=>row.selected);
+    const welding=selected.find(isWeldingProcess);
+    return selected.filter(row=>!isWeldingProcess(row)||row===welding);
+  }
   if(item.routingSnapshot){
     let includedWelding=false;
     return item.routingSnapshot.steps.map(step=>{
-      const welding=step.kind==="welding"&&!includedWelding;
+      const kind=step.kind??processKind(step.name);
+      const welding=kind==="welding"&&!includedWelding;
       if(welding) includedWelding=true;
-      return {id:step.recordId,name:step.name,criteria:step.criteria,routed:true,welding,final:step.kind==="final"};
-    });
+      return {id:step.recordId??step.processId??step.id,name:step.name,criteria:step.criteria??"",routed:true,welding,final:kind==="final"};
+    }).filter(process=>!isFinalProcess(process));
   }
   const welding=selection.find(isWeldingProcess);
-  return selection.filter(process=>isWeldingProcess(process)?process===welding:mapping[process.id]?.includes(item.id));
+  return selection.filter(process=>!isFinalProcess(process)&&(isWeldingProcess(process)?process===welding:mapping[process.id]?.includes(item.id)));
 }

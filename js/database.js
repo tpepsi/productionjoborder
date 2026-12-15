@@ -10,7 +10,7 @@ export const stores = [
 export const initialFamilies = ["Door Frame","Window Frame","Casement","Sliding","Corner","Fixed Glass","Grille Door","Special Profile Door Frame"];
 export const initialProcesses = ["Roll Forming","Cutting Angle","Cutting Joint & Hole","Punching Hidden Hinges Hole","Spot Welding Hinges","Punching Lock & Screw Lock","Cutting","Punching","Laser Cutting","Laser Tube Cutting","Bending","Welding Combine","Welding","Grinding","Painting","Assembly","Final Inspection"];
 export const defaults = {
-  company:"JUN MANUFACTURING SDN. BHD.", system:"Production Job Order System", title:"Job Order",
+  company:"JUN MANUFACTURING SDN. BHD.", system:"Production Job Order System", title:"Production Record",
   formNumber:"F 01-01", formRevision:"Rev. 04", paper:"A4 Portrait", font:"Times New Roman",
   fontSize:12, blankRows:3, defaultProcesses:[], dateFormat:"DD/MM/YYYY", backupDays:7,
   logo:"", backupAt:""

@@ -14,7 +14,11 @@ import {inspectImport} from "../js/welding-import.js";
 import {weldingDetails, buildFormModel, createExcelForm, formRows, formReference, infoRows, renderForm, processHeaders} from "../js/form-document.js";
 import {computeRequirements, orderBomLines} from "../js/bom.js";
 import {validateBackup, defaults, stores, DB_VERSION, transaction, readFifo, confirmed, read} from "../js/database.js";
-import {saveFormData} from "../js/form-export.js";
+import {saveFormData, savedFormInput, matchMaterials, usageByOrder} from "../js/form-export.js";
+import {initialRoute, categoryRoute, changeProcesses, addProcess} from "../js/form-processes.js";
+import {processesForItem} from "../js/routing-revision.js";
+import {importUsage, parseUsageWorkbook, saveUsage} from "../js/material-usage.js";
+import {checkMissingRecords} from "../js/form-records.js";
 
 const root=new URL("../",import.meta.url);
 function library(file){
@@ -402,15 +406,20 @@ test("Excel form includes all parts, confirmed Welding values, embedded logo, po
   for(const sheet of processSheets){
     assert.match(sheet.pageSetup.printArea,/^A1:H\d+$/);
     const header=sheet.getSheetValues().find(row=>row?.includes("Output OK/NG"));
-    assert.deepEqual(Array.from(header).slice(1),["Process","Qty","Operator","Date","Criteria","Output OK/NG","Defect","Remarks"]);
+    assert.deepEqual(Array.from(header).slice(1),["Process","Qty","Operator","Date","Control Item","Output OK/NG","Defect","Remarks"]);
     assert.equal(sheet.getCell("E"+sheet.getSheetValues().findIndex(row=>row?.includes("Output OK/NG"))).alignment.wrapText,true);
   }
   const infoHeader=reconstructed.worksheets[0].getSheetValues().findIndex(row=>row?.includes("Product Code"));
   assert.equal(reconstructed.worksheets[0].getCell("B"+infoHeader).border.left.style,"thin");
   const values=reconstructed.worksheets.flatMap(ws=>ws.getSheetValues().flat());
-  assert.ok(values.includes("Part 1 — Job Order Information"));
-  assert.ok(values.includes("Part 2 — Raw Material Information"));
-  assert.ok(values.includes("Part 3 — Production Process Record"));
+  assert.ok(values.includes("Part 1: Order Information"));
+  assert.ok(values.includes("Part 2: Raw Material Information"));
+  assert.ok(values.includes("Part 3: Production Process Output Record"));
+  assert.equal(headerSheet.getCell("B2").value,"Production Record");
+  assert.equal(headerSheet.getCell("A3").value,"Part 1: Order Information");
+  assert.equal(headerSheet.getCell("A6").value,"Issued By");
+  assert.equal(headerSheet.getCell("C6").value,jo.issuedBy);
+  assert.ok(!values.some(value=>/Issued By \/|Verified By|Final Inspection|____/.test(value)));
   assert.ok(values.includes("A-2/11-80\nY-1/12-70\nHF-2/12-50"));
 });
 function singleItemForm(overrides={}){
@@ -440,7 +449,7 @@ test("Process suggestions use each item's Welding allocation without selecting W
   assert.equal(cutting.criteria,"Check length");
   assert.equal(cutting.operator,"Cutter");
   const html=renderForm(model);
-  assert.match(html,/<th scope="col">Criteria<\/th><th scope="col">Output OK\/NG<\/th>/);
+  assert.match(html,/<th scope="col">Control Item<\/th><th scope="col">Output OK\/NG<\/th>/);
   assert.match(html,/Inspection criteria reference: SOP 1/);
   assert.doesNotMatch(html,/Inspection criteria reference: Appearance/);
   assert.equal(singleItemForm().items[0].processes[0].criteria,"Appearance & Angle");
@@ -472,6 +481,204 @@ test("Part 1 defaults to essential fields and headers separate Form Number and R
   assert.ok(infoRows(detailed).some(([,value])=>value==="Special requirement"));
   assert.deepEqual(detailed.items[0].customers,["SO 31"]);
   assert.match(renderForm(model,"./assets/logo.png"),/class="form-number">F 01-01<\/div><div class="form-revision">Rev\. 04<\/div>/);
+  const html=renderForm(singleItemForm({cfg:{...defaults,title:"Incoming Working Record"}}));
+  assert.match(html,/<h3>Production Record<\/h3>/);
+  assert.match(html,/Job Order No\.<\/strong> JO 01.*Date<\/strong> 01\/11\/2026.*Issued By<\/strong> Tester/);
+  assert.equal(html.match(/Issued By/g).length,1);
+  assert.doesNotMatch(html,/signatures|Verified By|____|Incoming Working Record/);
+  assert.doesNotMatch(renderForm(singleItemForm({parts:["process"]})),/Issued By/);
+});
+const categoryNames={
+  "Door Frame":["Roll Forming","Punching","Laser Cutting","Bending","Spot Welding","Welding","Grinding","Assembly","Painting"],
+  "Window Frame":["Roll Forming","Punching","Bending","Punching of Round Bar/Pipe","Laser Cutting of Pipe","Welding","Grinding","Assembly & QC","Paint Coating"]
+};
+for(const [category,names] of Object.entries(categoryNames)){
+  test(category+" selects nine ordered controls, preserves FIFO and wraps Excel cells",async()=>{
+    const sources=[{id:"w",name:"Welding"},{id:"f",name:"Final Inspection"}];
+    const route=categoryRoute(initialRoute(items[1],[],{},sources,{}),category,sources);
+    const expected=names.map(name=>[name,name==="Roll Forming"?"Appearance, Thickness, Length":
+      name==="Welding"?"Appearance, Angle":name==="Assembly & QC"?"Length, Width":"Appearance"]);
+    assert.deepEqual(route.rows.filter(row=>row.selected).map(row=>[row.name,row.criteria]),expected);
+    const model=singleItemForm({itemRoutes:{i1:route},allocations:allocateFIFO(orders,items,outputs).allocations,
+      inspections:{[key("i1","w")]:{result:"NG"}}});
+    const rows=model.items[0].processes;
+    assert.deepEqual(rows.map(row=>[row.name,row.criteria]),expected);
+    assert.deepEqual([rows[5].id,rows[5].qty,rows[5].operator,rows[5].result],["w",200,"A, Y, HF","NG"]);
+    assert.equal(rows[5].remarks,"A-2/11-80\nY-1/12-70\nHF-2/12-50");
+    assert.equal(rows[0].result,undefined);
+    const loaded=new ExcelJS.Workbook();
+    await loaded.xlsx.load(await createExcelForm(ExcelJS,model).xlsx.writeBuffer());
+    const found=[];
+    for(const sheet of loaded.worksheets){
+      sheet.eachRow(row=>{
+        if(!names.includes(row.getCell(1).value)) return;
+        const cell=row.getCell(5);
+        found.push([row.getCell(1).value,cell.value]);
+        assert.ok(cell.alignment.wrapText);
+        if(row.getCell(1).value==="Roll Forming") assert.ok(row.height>=45);
+      });
+    }
+    assert.deepEqual(found,expected);
+  });
+}
+test("Form changes are item-specific, retain actuals, and defer to a newer approved snapshot",async()=>{
+  const jo=await saveOrder({number:"Form routes",issuedBy:"Original issuer",issueDate,category:"Make to Stock",
+    items:[{id:"first-route",productCode:"Frame A",qty:5},{id:"second-route",productCode:"Frame B",qty:10}]});
+  const other=await saveOrder({number:"Other routes",issuedBy:"Other",issueDate,category:"Make to Stock",
+    items:[{id:"other-route",productCode:"Frame A",qty:6}]});
+  const routingSnapshot={version:"approved-1",revision:"Rev.00",steps:[
+    {recordId:"p",name:"Punching",criteria:"Gauge",kind:"production"},
+    {recordId:"f",name:"Final Inspection",criteria:"Old",kind:"final"}]};
+  const itemId="first-route";
+  await transaction(["jobOrderItems","processRecords","inspectionRecords"],"readwrite",async tx=>{
+    await tx.put("jobOrderItems",{...await tx.get("jobOrderItems",itemId),routingSnapshot});
+    for(const processId of ["p","f"]){
+      const common={joId:jo.id,itemId,processId,id:key(itemId,processId)};
+      await tx.put("processRecords",{...common,values:{qty:"3",operator:"Lin",date:issueDate,criteria:"Original"}});
+      await tx.put("inspectionRecords",{...common,values:{result:"NG"}});
+    }
+  });
+  const load=()=>read("jobOrderItems","formSettings","processes","rawMaterialRecords","processRecords","inspectionRecords");
+  const before=await load(),input=savedFormInput(before,jo,defaults);
+  const [first,second]=input.allItems;
+  const original=initialRoute(first,[],{},before.processes,input.manual);
+  assert.deepEqual(original.rows.map(row=>row.name),["Punching"]);
+  const route=categoryRoute(original,"Door Frame",original.rows);
+  changeProcesses(route,"clear-processes");
+  assert.ok(route.rows.every(row=>!row.selected));
+  changeProcesses(route,"all-processes");
+  assert.ok(route.rows.every(row=>row.selected));
+  route.rows[0].selected=false;
+  route.rows[1].name="Punch";
+  route.rows[1].criteria="Appearance\nSize";
+  changeProcesses(route,"remove-process",route.rows[2].id);
+  addProcess(route,"Deburring",[]);
+  const added=route.rows.at(-1);
+  assert.equal(added.criteria,"Appearance");
+  assert.equal(added.selected,true);
+  changeProcesses(route,"process-up",added.id);
+  assert.equal(route.rows.at(-2),added);
+  input.itemRoutes[first.id]=route;
+  input.itemRoutes[second.id]=categoryRoute(initialRoute(second,[],{},[],{}),"Window Frame",[]);
+  await saveFormData({...input,jo},"");
+  const after=await load(),saved=savedFormInput(after,jo,defaults);
+  assert.deepEqual(saved.itemRoutes,input.itemRoutes);
+  assert.deepEqual(savedFormInput(after,other,defaults).itemRoutes,{});
+  assert.deepEqual(after.processes,before.processes);
+  assert.deepEqual(after.jobOrderItems,before.jobOrderItems);
+  assert.deepEqual(after.processRecords,before.processRecords);
+  assert.deepEqual(after.inspectionRecords,before.inspectionRecords);
+  const model=singleItemForm({...saved,jo});
+  assert.deepEqual(model.items[0].processes.map(row=>row.name),["Punch","Bending","Spot Welding","Welding","Grinding","Assembly","Deburring","Painting"]);
+  const punch=model.items[0].processes[0];
+  assert.deepEqual([punch.criteria,punch.operator,punch.qty,punch.date,punch.result],["Appearance\nSize","Lin",3,issueDate,"NG"]);
+  assert.deepEqual(model.items[1].processes.map(row=>row.name),categoryNames["Window Frame"]);
+  const revised={...first,routingSnapshot:{...routingSnapshot,version:"approved-2"}};
+  assert.deepEqual(processesForItem(revised,[],{},saved.itemRoutes).map(row=>row.name),["Punching"]);
+  assert.deepEqual(categoryRoute(route,"Door Frame",original.rows).rows.map(row=>row.name),categoryNames["Door Frame"]);
+});
+test("Raw material workbook usage matches JO number and selected product without copying into manual records",async()=>{
+  const book=XLSX.utils.book_new();
+  const rows=[["Usage Date","Job Order No.","Raw Material","Material Code","Date Received","Product Code"],
+    [issueDate,"jo 01","Coil","C1",issueDate,"A1200×600 (fixed)"],[issueDate,"JO 01","Tube","T2",issueDate,escape],
+    [issueDate,"JO 02","Bar","B3",issueDate,fixed]];
+  XLSX.utils.book_append_sheet(book,XLSX.utils.aoa_to_sheet(rows),"Usage");
+  const bytes=XLSX.write(book,{type:"buffer",bookType:"xlsx"});
+  const parsed=parseUsageWorkbook(XLSX,XLSX.read(bytes,{type:"buffer"}));
+  assert.equal((await importUsage(parsed,"usage.xlsx",bytes)).added,3);
+  const usage=await transaction(["rawMaterialRecords"],"readonly",usageByOrder);
+  const matchedMaterials=matchMaterials(usage,orders[1],[items[1],{...items[3],joId:"j1"}],["i1"]);
+  assert.deepEqual(matchedMaterials,[{id:usage.get("JO 01").find(row=>row.code==="C1").id,name:"Coil",code:"C1",date:issueDate}]);
+  const model=singleItemForm({parts:["raw"],matchedMaterials});
+  assert.match(renderForm(model),/Coil<\/td><td>C1<\/td><td>01\/11\/2026/);
+  assert.deepEqual(formRows(model)[0].at(-1).values,["Coil","C1","01/11/2026"]);
+});
+test("Manual usage retains unmatched values, follows edits and distinguishes Fixed from Escape",async()=>{
+  const jo=await saveOrder({number:"Usage test",issuedBy:"Tester",issueDate,category:"Make to Stock",
+    items:[{id:"usage-fixed",productCode:fixed,qty:1}]});
+  const before=await read("jobOrders","products");
+  const fields={usageDate:issueDate,joNumber:"Unknown JO",name:"Sheet",code:"S1",date:issueDate,productCode:escape};
+  const unknown=await saveUsage(fields);
+  assert.equal(unknown.matchStatus,"Unmatched");
+  assert.match(unknown.matchReason,/Job Order No/);
+  assert.equal(unknown.joNumber,fields.joNumber);
+  const wrongProduct=await saveUsage({...fields,joNumber:jo.number},unknown);
+  assert.equal(wrongProduct.matchStatus,"Unmatched");
+  assert.match(wrongProduct.matchReason,/Product Code/);
+  assert.equal(wrongProduct.productCode,escape);
+  const corrected=await saveUsage({...fields,joNumber:jo.number.toLowerCase(),productCode:fixed},wrongProduct);
+  assert.equal(corrected.id,unknown.id);
+  assert.equal(corrected.matchStatus,"Matched");
+  assert.equal(corrected.matchReason,"");
+  assert.equal(corrected.productCode,fixed);
+  assert.deepEqual(await read("jobOrders","products"),before);
+});
+test("Saved item, part and material filters restrict preview and Excel without removing usage rows",async()=>{
+  const jo=await saveOrder({number:"Material filters",issuedBy:"Tester",issueDate,category:"Make to Stock",
+    items:[{id:"filter-a",productCode:fixed,qty:1},{id:"filter-b",productCode:escape,qty:2}]});
+  const imported=[fixed,fixed,fixed,fixed,"",escape].map((productCode,index)=>({
+    usageDate:issueDate,joNumber:jo.number,name:"Material "+index,code:"Code-"+index,date:issueDate,productCode
+  }));
+  await importUsage(imported,"filters.xlsx",new TextEncoder().encode("filters"));
+  const load=()=>read("jobOrderItems","processes","formSettings","rawMaterialRecords","processRecords","inspectionRecords");
+  const before=await load(),input=savedFormInput(before,jo,defaults);
+  assert.deepEqual(input.selected,["filter-a","filter-b"]);
+  assert.deepEqual(input.parts,["info","raw","process"]);
+  assert.deepEqual(input.excludedMaterialIds,[]);
+  const usage=await transaction(["rawMaterialRecords"],"readonly",usageByOrder);
+  const applicable=ids=>matchMaterials(usage,jo,input.allItems,ids);
+  assert.equal(applicable(input.selected).length,6);
+  assert.deepEqual(applicable([]).map(row=>row.code),["Code-4"]);
+  const selected=["filter-a"],matchedMaterials=applicable(selected);
+  assert.equal(matchedMaterials.length,5);
+  const excludedMaterialIds=matchedMaterials.filter(row=>["Code-0","Code-2"].includes(row.code)).map(row=>row.id);
+  await saveFormData({...input,jo,selected,parts:["raw"],excludedMaterialIds,blankRows:0},"");
+  const after=await load(),saved=savedFormInput(after,jo,defaults);
+  assert.deepEqual(after.rawMaterialRecords,before.rawMaterialRecords);
+  assert.deepEqual(saved.selected,selected);
+  assert.deepEqual(saved.parts,["raw"]);
+  assert.deepEqual(saved.excludedMaterialIds,excludedMaterialIds);
+  const model=singleItemForm({...saved,jo,matchedMaterials:applicable(saved.selected)});
+  assert.deepEqual(model.materials.map(row=>row.code).sort(),["Code-1","Code-3","Code-4"]);
+  const html=renderForm(model);
+  assert.doesNotMatch(html,/Part 1|Part 3|Code-[025]/);
+  assert.equal(html.match(/Code-/g).length,3);
+  const book=new ExcelJS.Workbook();
+  await book.xlsx.load(await createExcelForm(ExcelJS,model).xlsx.writeBuffer());
+  const codes=Array.from(book.worksheets[0].getSheetValues()).map(row=>row?.[5]).filter(value=>/^Code-/.test(value));
+  assert.deepEqual(codes.sort(),["Code-1","Code-3","Code-4"]);
+});
+test("Completeness warnings stay in the app and previously issued forms only",async()=>{
+  const input={jo:orders[1],allItems:[items[1]],materials:[],manual:{},inspections:{},allocations:[]};
+  const issues=checkMissingRecords(input,"2026-12-01");
+  assert.ok(issues.working&&issues.missing.length);
+  const model=singleItemForm({working:issues.working});
+  const row=model.items[0].processes[0];
+  for(const field of ["qty","operator","date","result"]) assert.equal(row[field],undefined);
+  const warning=/working record|missing records?|allocation|verified by/i;
+  assert.doesNotMatch(renderForm(model),warning);
+  const book=new ExcelJS.Workbook();
+  await book.xlsx.load(await createExcelForm(ExcelJS,model).xlsx.writeBuffer());
+  for(const sheet of book.worksheets){
+    assert.doesNotMatch(sheet.getSheetValues().flat().join(" "),warning);
+    assert.doesNotMatch(sheet.headerFooter.oddFooter,warning);
+    assert.match(sheet.headerFooter.oddFooter,/Page 1 of 1/);
+  }
+  const history={...model,processLayout:3};
+  assert.match(renderForm(history),/Incomplete working record/);
+  assert.match(createExcelForm(ExcelJS,history).worksheets[0].headerFooter.oddFooter,/Incomplete working record/);
+});
+test("Existing eight-column history retains its issued layout and saved title",()=>{
+  const legacy=singleItemForm();
+  legacy.processLayout=2;
+  legacy.cfg.title="Job Order";
+  const html=renderForm(legacy);
+  assert.match(html,/<h3>Job Order<\/h3>/);
+  assert.match(html,/<th scope="col">Criteria<\/th>/);
+  assert.match(html,/Verified By \/ Date/);
+  const rows=formRows(legacy).flat();
+  assert.ok(rows.some(row=>row.values.includes("Criteria")));
+  assert.match(rows.at(-1).values[0],/^Issued By \/ Date/);
 });
 test("Historical form snapshots still render and export their stored combined reference and optional details",()=>{
   const {formNumber,formRevision,...cfg}=singleItemForm().cfg;
